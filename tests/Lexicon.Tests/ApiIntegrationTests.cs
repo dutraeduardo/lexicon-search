@@ -80,7 +80,7 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
-        Assert.Equal("0.2.1", openApiJson.GetProperty("info").GetProperty("version").GetString());
+        Assert.Equal("0.2.2", openApiJson.GetProperty("info").GetProperty("version").GetString());
 
         var playground = await _client.GetAsync("/");
         Assert.Equal(HttpStatusCode.OK, playground.StatusCode);

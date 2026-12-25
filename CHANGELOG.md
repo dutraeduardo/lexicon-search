@@ -2,7 +2,7 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-25
 
 ### Fixed & Polished
 - **Core Thread-Safety & Input Guards (`InvertedIndex.cs`, `LevenshteinMatcher.cs`):**
@@ -10,9 +10,10 @@ All notable changes to `lexicon-search` are documented in this file.
   - Guarded `InvertedIndex.RemoveDocument` to return `false` on null/empty paths without throwing.
   - Guarded `LevenshteinMatcher.DamerauLevenshteinDistance` with `ArgumentOutOfRangeException.ThrowIfNegative(maxDistance)`.
   - Fixed XML `<returns>` documentation on `InvertedIndex.GetFileStates()`.
-- **Watcher Shutdown Safety (`IndexWatchService.cs`):**
+- **Watcher Startup & Shutdown Safety (`IndexWatchService.cs`):**
+  - Subscribed `FileSystemWatcher` event handlers (`Created`, `Changed`, `Deleted`, `Renamed`, `Error`) before setting `EnableRaisingEvents = true` to avoid dropping events during startup.
   - Detached `_watcher` under `_debounceLock` in `StopWatcher()` before disabling/disposing outside the lock, and simplified the redundant directory branch in `ShouldIgnorePath`.
-- **XML Docs & Tests:** Completed `<param>`/`<returns>` XML docs across `Lexicon.Cli` and `Lexicon.Api` public members (`Program.Main`, `BenchmarkRunner.Run`, `LatencyStats`, `BenchmarkReport`, `OpenApiSpec.Build`, `ReindexCoordinator.EnterAsync`); stabilized `IndexWatchServiceTests` against `ReindexRuns` increment race after delete; added regression coverage bringing xUnit tests to **53/53 PASS** (0 warnings, 0 `CS1591`).
+- **XML Docs, Release Metadata & Tests:** Completed `<param>`/`<returns>` XML docs across `Lexicon.Cli` and `Lexicon.Api` public members (`Program.Main`, `BenchmarkRunner.Run`, `LatencyStats`, `BenchmarkReport`, `OpenApiSpec.Build`, `ReindexCoordinator.EnterAsync`); stabilized `IndexWatchServiceTests` against `ReindexRuns` increment race after delete; bumped OpenAPI version to `0.2.2`; added regression coverage bringing xUnit tests to **53/53 PASS** (0 warnings, 0 `CS1591`).
 
 ## [0.2.1] - 2026-12-25
 

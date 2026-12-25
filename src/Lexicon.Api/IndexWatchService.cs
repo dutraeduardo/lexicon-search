@@ -104,8 +104,7 @@ public sealed class IndexWatchService : BackgroundService
         _watcher = new FileSystemWatcher(_normalizedRoot)
         {
             IncludeSubdirectories = true,
-            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.DirectoryName,
-            EnableRaisingEvents = true
+            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.DirectoryName
         };
 
         _watcher.Created += OnFileChanged;
@@ -113,6 +112,7 @@ public sealed class IndexWatchService : BackgroundService
         _watcher.Deleted += OnFileChanged;
         _watcher.Renamed += OnFileRenamed;
         _watcher.Error += OnWatcherError;
+        _watcher.EnableRaisingEvents = true;
 
         _logger.LogInformation(
             "Index watcher active on {RootPath} (debounce={DebounceMs} ms, extensions={Extensions}).",

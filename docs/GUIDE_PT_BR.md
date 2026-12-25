@@ -1,4 +1,4 @@
-# Guia Completo em Português — `lexicon-search` (`v0.2.1`)
+# Guia Completo em Português — `lexicon-search` (`v0.2.2`)
 
 Este guia explica **o que o motor faz por dentro**, **como usar no dia a dia** (inclusive com um vault do Obsidian ou base de notas Markdown) e **quais decisões técnicas destacar em entrevistas de engenharia**.
 
