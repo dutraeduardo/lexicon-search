@@ -210,7 +210,10 @@ public sealed class SearchEngine : IDisposable
             {
                 // Score exact phrase terms (no fuzzy) and apply BM25F phrase relevance bonus.
                 var scoredPhraseTerms = new HashSet<string>(StringComparer.Ordinal);
-                var phraseBoostFactor = Math.Max(0.0, opts.PhraseBoost - 1.0);
+                var safePhraseBoost = double.IsFinite(opts.PhraseBoost)
+                    ? Math.Clamp(opts.PhraseBoost, 1.0, 10.0)
+                    : 1.0;
+                var phraseBoostFactor = safePhraseBoost - 1.0;
 
                 foreach (var (seqTerms, matches) in analyzedPhrases)
                 {

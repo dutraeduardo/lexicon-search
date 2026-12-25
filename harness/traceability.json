@@ -19,6 +19,10 @@
     { "ac": "AC-15", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "QueryParserTests.ExactPhraseMatchesAdjacentOrderAndRejectsReversedOrDistantTerms" },
     { "ac": "AC-16", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "QueryParserTests.FiltersByExtensionPathAndExclusion" },
     { "ac": "AC-17", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "IndexWatchServiceTests.WatcherDebouncesAndReindexesCreateModifyDeleteWhileIgnoringExcludedPaths" },
-    { "ac": "AC-18", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" }
+    { "ac": "AC-18", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" },
+    { "ac": "AC-19", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IndexSerializerTests.RejectsMalformedCountsDeltasUnknownDocIdsAndTrailingBytes" },
+    { "ac": "AC-20", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IncrementalIndexerTests.SkipsEscapingFileSymlinksAndDirectorySymlinkLoops" },
+    { "ac": "AC-21", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IndexWatchServiceTests.WatcherIgnoresOutOfRootSymlinkEscapesAndCoordinatesReindex" },
+    { "ac": "AC-22", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "ApiIntegrationTests.InvalidQueryParametersReturnBadRequest" }
   ]
 }

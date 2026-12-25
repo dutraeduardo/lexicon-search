@@ -16,6 +16,11 @@ public static class IndexSerializer
     /// </summary>
     public const int FormatVersion = 1;
 
+    /// <summary>
+    /// Maximum allowed binary index file size in bytes (256 MiB) when loading from disk.
+    /// </summary>
+    public const long MaxIndexFileSizeBytes = 256L * 1024 * 1024;
+
     private static ReadOnlySpan<byte> MagicHeader => "LEXI"u8;
     private static ReadOnlySpan<byte> MagicFooter => "IXEL"u8;
 
@@ -151,6 +156,12 @@ public static class IndexSerializer
             throw new FileNotFoundException($"Index file not found: {fullPath}", fullPath);
         }
 
+        var fileInfo = new FileInfo(fullPath);
+        if (fileInfo.Length > MaxIndexFileSizeBytes)
+        {
+            throw new InvalidDataException($"Index file exceeds maximum allowed size ({MaxIndexFileSizeBytes} bytes).");
+        }
+
         var raw = File.ReadAllBytes(fullPath);
         const int trailerLength = sizeof(ulong) + 4; // checksum + "IXEL"
         if (raw.Length < 4 + sizeof(int) + trailerLength)
@@ -189,6 +200,11 @@ public static class IndexSerializer
             }
 
             var totalBytesIndexed = reader.ReadInt64();
+            if (totalBytesIndexed < 0)
+            {
+                throw new InvalidDataException("Negative totalBytesIndexed value in index file.");
+            }
+
             var lastIndexedTicks = reader.ReadInt64();
             var lastIndexedUtc = new DateTimeOffset(Math.Clamp(lastIndexedTicks, DateTimeOffset.MinValue.UtcTicks, DateTimeOffset.MaxValue.UtcTicks), TimeSpan.Zero);
 
@@ -197,22 +213,34 @@ public static class IndexSerializer
                 RemoveStopwords = reader.ReadBoolean(),
                 EnableStemming = reader.ReadBoolean(),
                 IncludeJoinedIdentifiers = reader.ReadBoolean(),
-                MinTokenLength = Math.Max(1, reader.ReadInt32())
+                MinTokenLength = Math.Clamp(reader.ReadInt32(), 1, 64)
             };
 
             var rootPath = reader.ReadString();
 
             var docCount = reader.ReadInt32();
-            if (docCount < 0)
+            if (docCount < 0 || docCount > bodyLength)
             {
-                throw new InvalidDataException("Negative document count in index file.");
+                throw new InvalidDataException("Invalid document count in index file.");
             }
 
-            var documents = new List<DocumentRecord>(docCount);
+            var documents = new List<DocumentRecord>(Math.Min(docCount, 1024));
+            var docIds = new HashSet<int>(Math.Min(docCount, 1024));
+            var docPaths = new HashSet<string>(Math.Min(docCount, 1024), StringComparer.Ordinal);
             for (var i = 0; i < docCount; i++)
             {
                 var docId = reader.Read7BitEncodedInt();
+                if (docId <= 0 || !docIds.Add(docId))
+                {
+                    throw new InvalidDataException($"Invalid or duplicate document ID {docId} in index file.");
+                }
+
                 var relativePath = reader.ReadString();
+                if (string.IsNullOrEmpty(relativePath) || !docPaths.Add(relativePath))
+                {
+                    throw new InvalidDataException("Empty or duplicate relative path in index file.");
+                }
+
                 var title = reader.ReadString();
                 var snippetText = reader.ReadString();
                 var titleLength = reader.Read7BitEncodedInt();
@@ -221,6 +249,11 @@ public static class IndexSerializer
                 var fileSizeBytes = reader.ReadInt64();
                 var lastWriteTicks = reader.ReadInt64();
                 var contentHash = reader.ReadUInt64();
+
+                if (titleLength < 0 || headingLength < 0 || bodyLengthField < 0 || fileSizeBytes < 0)
+                {
+                    throw new InvalidDataException("Negative document field length or file size in index file.");
+                }
 
                 documents.Add(new DocumentRecord(
                     docId,
@@ -236,35 +269,67 @@ public static class IndexSerializer
             }
 
             var termCount = reader.ReadInt32();
-            if (termCount < 0)
+            if (termCount < 0 || termCount > bodyLength)
             {
-                throw new InvalidDataException("Negative vocabulary count in index file.");
+                throw new InvalidDataException("Invalid vocabulary count in index file.");
             }
 
-            var postings = new Dictionary<string, (int GlobalFreq, List<PostingEntry> Entries)>(termCount, StringComparer.Ordinal);
+            var postings = new Dictionary<string, (int GlobalFreq, List<PostingEntry> Entries)>(Math.Min(termCount, 4096), StringComparer.Ordinal);
             for (var i = 0; i < termCount; i++)
             {
                 var term = reader.ReadString();
                 var globalFreq = reader.Read7BitEncodedInt();
                 var postingCount = reader.Read7BitEncodedInt();
-                var entries = new List<PostingEntry>(postingCount);
+                if (string.IsNullOrEmpty(term) || globalFreq < 0 || postingCount < 0 || postingCount > docCount)
+                {
+                    throw new InvalidDataException("Invalid vocabulary entry or posting count in index file.");
+                }
+
+                if (postings.ContainsKey(term))
+                {
+                    throw new InvalidDataException($"Duplicate vocabulary term '{term}' in index file.");
+                }
+
+                var entries = new List<PostingEntry>(Math.Min(postingCount, 1024));
 
                 var prevDocId = 0;
                 for (var j = 0; j < postingCount; j++)
                 {
-                    var docId = prevDocId + reader.Read7BitEncodedInt();
+                    var docDelta = reader.Read7BitEncodedInt();
+                    if (docDelta <= 0)
+                    {
+                        throw new InvalidDataException("Non-increasing document ID delta in posting list.");
+                    }
+
+                    var docId = checked(prevDocId + docDelta);
+                    if (!docIds.Contains(docId))
+                    {
+                        throw new InvalidDataException($"Posting references unknown document ID {docId}.");
+                    }
+
                     prevDocId = docId;
 
                     var titleTf = reader.Read7BitEncodedInt();
                     var headingTf = reader.Read7BitEncodedInt();
                     var bodyTf = reader.Read7BitEncodedInt();
                     var posCount = reader.Read7BitEncodedInt();
+                    if (titleTf < 0 || headingTf < 0 || bodyTf < 0 || posCount < 0 || posCount > bodyLength)
+                    {
+                        throw new InvalidDataException("Negative term frequency or invalid position count in posting list.");
+                    }
+
                     var positions = posCount > 0 ? new int[posCount] : [];
 
                     var prevPos = 0;
                     for (var k = 0; k < posCount; k++)
                     {
-                        var pos = prevPos + reader.Read7BitEncodedInt();
+                        var posDelta = reader.Read7BitEncodedInt();
+                        if (posDelta < 0 || (k > 0 && posDelta == 0))
+                        {
+                            throw new InvalidDataException("Invalid or non-increasing token position delta in posting list.");
+                        }
+
+                        var pos = checked(prevPos + posDelta);
                         prevPos = pos;
                         positions[k] = pos;
                     }
@@ -275,13 +340,18 @@ public static class IndexSerializer
                 postings[term] = (globalFreq, entries);
             }
 
+            if (ms.Position != bodyLength)
+            {
+                throw new InvalidDataException("Index file contains unexpected trailing bytes inside payload.");
+            }
+
             var index = new InvertedIndex(analyzerOptions);
             index.ReplaceState(analyzerOptions, rootPath, totalBytesIndexed, lastIndexedUtc, documents, postings);
             return index;
         }
-        catch (EndOfStreamException ex)
+        catch (Exception ex) when (ex is EndOfStreamException or FormatException or ArgumentOutOfRangeException or OverflowException)
         {
-            throw new InvalidDataException("Unexpected end of stream while reading index file.", ex);
+            throw new InvalidDataException("Malformed or truncated binary payload in index file.", ex);
         }
     }
 

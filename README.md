@@ -43,20 +43,20 @@ No Lucene.NET. No Elasticsearch. No NLP packages. Every core data structure and 
 - **Damerau-Levenshtein Fuzzy Search (`Fuzzy/LevenshteinMatcher.cs`):** Optimal string alignment distance (substitution, insertion, deletion, adjacent transposition) with `stackalloc`/`ArrayPool` DP buffers, length-bucket and padded-trigram pruning, edit-distance penalties (`d=1: 0.72`, `d=2: 0.45`), and `did_you_mean` / `corrections` metadata.
 - **Atomic Binary Storage & Real-Time Watcher (`Storage/`, `Lexicon.Api/IndexWatchService.cs`):** Versioned `.lex` format (`LEXI` header, `FormatVersion = 1`, delta-encoded 7-bit varints, FNV-1a 64-bit integrity checksum, `IXEL` footer) written atomically (`*.tmp` + flush to disk + `File.Move`). Incremental scanner skips unchanged files via `(FileSizeBytes, LastWriteUtcTicks)` and FNV-1a content hash, and the API optionally watches `LEXICON_ROOT_PATH` via `FileSystemWatcher` with a `500 ms` debounce.
 
-## Measured Benchmarks (`v0.2.0`)
+## Measured Benchmarks (`v0.2.1`)
 
 Host: **AMD Ryzen 7 5700G (16 threads), Fedora Linux 45, .NET SDK 9.0.321 (Runtime 9.0.23)**  
 Corpus: **2,500 synthetic Markdown + C# documents (3.321 MiB, 6,395 unique terms, seed `20261225`)**
 
 | Metric | Result |
 | --- | ---: |
-| Indexing Elapsed | `963.08 ms` |
-| Indexing Throughput | `2,595.9 docs/s` (`3.45 MiB/s`) |
+| Indexing Elapsed | `1022.18 ms` |
+| Indexing Throughput | `2,445.7 docs/s` (`3.25 MiB/s`) |
 | Binary `.lex` Size | `5.180 MiB` (includes positions + snippets) |
-| Managed Memory Delta | `41.353 MiB` |
-| Exact BM25F Latency (500 queries) | `p50 1.19 ms` · `p95 5.72 ms` · `p99 10.00 ms` · `mean 2.05 ms` |
-| Fuzzy DL Latency (500 queries) | `p50 0.69 ms` · `p95 3.45 ms` · `p99 6.35 ms` · `mean 1.19 ms` |
-| Trie Autocomplete Latency (500 queries) | `p50 0.0048 ms` · `p95 0.0056 ms` · `p99 0.0062 ms` · `mean 0.0050 ms` |
+| Managed Memory Delta | `41.348 MiB` |
+| Exact BM25F Latency (500 queries) | `p50 1.17 ms` · `p95 6.47 ms` · `p99 10.85 ms` · `mean 2.20 ms` |
+| Fuzzy DL Latency (500 queries) | `p50 0.70 ms` · `p95 3.45 ms` · `p99 6.10 ms` · `mean 1.19 ms` |
+| Trie Autocomplete Latency (500 queries) | `p50 0.0051 ms` · `p95 0.0056 ms` · `p99 0.0066 ms` · `mean 0.0051 ms` |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for raw JSON output and methodology notes, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for complexity and binary format specifications, and [docs/GUIDE_PT_BR.md](docs/GUIDE_PT_BR.md) for the complete Portuguese guide (algorithms, Obsidian usage, and interview notes).
 
@@ -109,7 +109,7 @@ LEXICON_ROOT_PATH=/path/to/docs LEXICON_WATCH=true ASPNETCORE_URLS=http://127.0.
   dotnet run --project src/Lexicon.Api -c Release
 ```
 
-Endpoints (`schema_version: 1`, hardened with `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`):
+Endpoints (`schema_version: 1`, hardened with strict SHA-256 `Content-Security-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`, COOP/CORP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`):
 
 - `GET /` (zero-dependency HTML Search Playground with live Trie autocomplete & chips)
 - `GET /health`
@@ -135,8 +135,8 @@ lexicon-search/
 │   ├── Lexicon.Cli/     # Dependency-free CLI + reproducible benchmark runner
 │   └── Lexicon.Api/     # ASP.NET Core Minimal API, FileSystemWatcher & GET / Playground
 ├── tests/
-│   └── Lexicon.Tests/   # 42 xUnit unit, concurrency, watcher, serialization & HTTP tests
-├── specs/               # SDD specifications (AC-01..AC-18)
+│   └── Lexicon.Tests/   # 52 xUnit unit, concurrency, security, watcher, serialization & HTTP tests
+├── specs/               # SDD specifications (AC-01..AC-22)
 ├── harness/             # Spec-to-test traceability matrix
 ├── docs/                # Architecture, benchmarks & PT-BR guide
 └── scripts/             # Local installer, uninstaller & deterministic harness check

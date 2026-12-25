@@ -19,6 +19,7 @@ const specs = [
   "specs/002-trie-fuzzy-and-incremental-storage.spec.md",
   "specs/003-cli-api-and-benchmarks.spec.md",
   "specs/004-query-parser-watch-and-playground.spec.md",
+  "specs/005-security-and-integrity-hardening.spec.md",
   "harness/traceability.json",
   "README.md",
   "docs/ARCHITECTURE.md",
@@ -46,6 +47,9 @@ if (coreCsproj !== null) {
   if (!/<TreatWarningsAsErrors>true<\/TreatWarningsAsErrors>/i.test(coreCsproj)) {
     errors.push("Lexicon.Core.csproj must set TreatWarningsAsErrors=true.");
   }
+  if (!/<GenerateDocumentationFile>true<\/GenerateDocumentationFile>/i.test(coreCsproj)) {
+    errors.push("Lexicon.Core.csproj must set GenerateDocumentationFile=true (CS1591).");
+  }
 }
 
 // 3. Verify BENCHMARKS.md contains real measured data (no placeholder tokens)
@@ -64,7 +68,7 @@ if (benchmarks !== null) {
 // 4. Verify API security headers and RootPath confinement
 const apiProgram = requireFile("src/Lexicon.Api/Program.cs");
 if (apiProgram !== null) {
-  for (const requiredToken of ["X-Content-Type-Options", "Referrer-Policy", "RootPath", "schema_version"]) {
+  for (const requiredToken of ["X-Content-Type-Options", "Referrer-Policy", "Content-Security-Policy", "X-Frame-Options", "RootPath", "schema_version"]) {
     if (!apiProgram.includes(requiredToken)) {
       errors.push(`src/Lexicon.Api/Program.cs missing required hardening token: ${requiredToken}`);
     }

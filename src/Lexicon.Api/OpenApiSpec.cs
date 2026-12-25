@@ -14,7 +14,7 @@ public static class OpenApiSpec
         info = new
         {
             title = "Lexicon Search API",
-            version = "0.2.0",
+            version = "0.2.1",
             description = "Local full-text search engine REST API backed by an inverted index, Okapi BM25F, exact phrase search, inline ext:/path:/-term filters, prefix Trie, Damerau-Levenshtein fuzzy matcher, and optional FileSystemWatcher auto-reindexing in pure C# .NET 9."
         },
         paths = new Dictionary<string, object>

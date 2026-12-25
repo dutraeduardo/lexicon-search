@@ -1,4 +1,4 @@
-# Guia Completo em Português — `lexicon-search` (`v0.2.0`)
+# Guia Completo em Português — `lexicon-search` (`v0.2.1`)
 
 Este guia explica **o que o motor faz por dentro**, **como usar no dia a dia** (inclusive com um vault do Obsidian ou base de notas Markdown) e **quais decisões técnicas destacar em entrevistas de engenharia**.
 
@@ -112,9 +112,9 @@ Sempre que você salvar, criar ou apagar um arquivo `.md` no vault, o `IndexWatc
    Separação de trabalho: leitura/tokenização (`PrepareDocument`) roda *fora* do write lock do `ReaderWriterLockSlim`; apenas a troca consistente das estruturas internas (postings, Trie, trigramas e metadados) segura o write lock. Testado com 16 readers concorrentes.
 3. **Como a busca por frase evita falsos positivos e continua rápida?**
    Interseção multi-ponteiro sobre postings ordenadas por `DocId` seguida por varredura linear sincronizada em `Positions[]` exigindo `pos[i+1] == pos[i] + 1`. Não usa regex no texto bruto e não permite expansão fuzzy dentro de aspas.
-4. **Como o `FileSystemWatcher` evita tempestade de eventos e loop infinito?**
-   Timer de debounce (`500 ms`) + gate `SemaphoreSlim(1, 1)` (single-flight com reagendamento para não perder edições finais) + filtro explícito de diretórios ignorados e do próprio arquivo `.lex`/`.tmp`.
-5. **Segurança da API (`Lexicon.Api`):**
-   `POST /api/v1/index` nunca aceita caminho vindo do cliente (confinado a `LEXICON_ROOT_PATH`), parâmetros são validados (`q`/`prefix` 1..256 chars, `limit` 1..50), respostas carregam `X-Content-Type-Options: nosniff` e `Referrer-Policy: no-referrer`, e o Playground escapa todo texto via `textContent` (sem `innerHTML`, zero XSS).
+4. **Como o `FileSystemWatcher` evita tempestade de eventos, loops e condições de corrida?**
+   Timer de debounce (`500 ms`) + `ReindexCoordinator` (`SemaphoreSlim(1, 1)` compartilhado com `POST /api/v1/index`, reagendando edições concorrentes sem deadlock) + filtro explícito de diretórios ignorados, symlinks externos, prefixos irmãos e do padrão atômico real `{indexPath}.{guid}.tmp`. O contador `ReindexRuns` é atômico (`Interlocked`/`Volatile`) e o desligamento drena a reindexação em andamento.
+5. **Segurança da API e do formato `.lex` (`Lexicon.Api`, `IndexSerializer`, `DocumentParser`):**
+   `POST /api/v1/index` nunca aceita caminho vindo do cliente (confinado a `LEXICON_ROOT_PATH`), `DocumentParser`/`IncrementalIndexer` ignoram symlinks de diretório (evitando loops) e bloqueiam escapes de root, `IndexSerializer.Load` valida limite de `256 MiB`, contagens, deltas estritamente crescentes, IDs existentes e ausência de bytes extras no payload. Na HTTP API, parâmetros duplicados ou com caracteres de controle retornam `400 Bad Request`; respostas enviam `Content-Security-Policy` estrita com hash SHA-256 no `script-src` (sem `'unsafe-inline'` para scripts), `X-Frame-Options: DENY`, `Permissions-Policy`, COOP/CORP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` e `Cache-Control: no-store` em `/api/*`; e o Playground escapa todo texto via `textContent` (zero XSS).
 6. **Qualidade & reprodutibilidade:**
-   `<Nullable>enable</Nullable>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, `<GenerateDocumentationFile>true</GenerateDocumentationFile>` com **0 warnings (`CS1591` incluído)**, benchmark determinístico (`seed=20261225`), CI no GitHub Actions e rastreabilidade spec-a-teste (`harness/traceability.json`).
+   `<Nullable>enable</Nullable>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, `<GenerateDocumentationFile>true</GenerateDocumentationFile>` com **0 warnings (`CS1591` incluído)**, benchmark determinístico (`seed=20261225`), CI no GitHub Actions, 52 testes xUnit e rastreabilidade spec-a-teste (`harness/traceability.json`, `AC-01..AC-22`).

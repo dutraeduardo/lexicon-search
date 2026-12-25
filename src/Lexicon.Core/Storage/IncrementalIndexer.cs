@@ -50,14 +50,19 @@ public static class IncrementalIndexer
 
         foreach (var filePath in EnumerateFiles(fullRoot, allowedExtensions))
         {
+            if (!DocumentParser.IsContainedInRoot(fullRoot, filePath))
+            {
+                skipped++;
+                continue;
+            }
+
             var relativePath = Path.GetRelativePath(fullRoot, filePath).Replace('\\', '/');
-            seenPaths.Add(relativePath);
 
             FileInfo info;
             try
             {
                 info = new FileInfo(filePath);
-                if (!info.Exists || info.Length > DocumentParser.MaxFileSizeBytes)
+                if (!info.Exists || !DocumentParser.IsSafeFileInRoot(fullRoot, info) || info.Length > DocumentParser.MaxFileSizeBytes)
                 {
                     skipped++;
                     continue;
@@ -68,6 +73,8 @@ public static class IncrementalIndexer
                 skipped++;
                 continue;
             }
+
+            seenPaths.Add(relativePath);
 
             var ticks = info.LastWriteTimeUtc.Ticks;
             var size = info.Length;
@@ -153,10 +160,26 @@ public static class IncrementalIndexer
             foreach (var subDir in subDirs)
             {
                 var dirName = Path.GetFileName(subDir);
-                if (!DocumentParser.IgnoredDirectories.Contains(dirName))
+                if (DocumentParser.IgnoredDirectories.Contains(dirName))
                 {
-                    dirs.Push(subDir);
+                    continue;
                 }
+
+                // Never traverse directory symlinks/reparse points to avoid cycles and root escapes.
+                try
+                {
+                    var dirInfo = new DirectoryInfo(subDir);
+                    if (dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                dirs.Push(subDir);
             }
 
             IEnumerable<string> files;

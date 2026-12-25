@@ -63,10 +63,77 @@ public sealed class IndexWatchServiceTests : IDisposable
             await WaitUntilAsync(() => engine.Search("updatedtoken").TotalHits == 0, timeoutMs: 4000);
 
             Assert.True(watcher.ReindexRuns >= 1);
+
+            // Atomic temp file pattern (.lex.<guid>.tmp) and sibling prefix paths must be ignored.
+            var runsBefore = watcher.ReindexRuns;
+            await File.WriteAllTextAsync($"{indexPath}.{Guid.NewGuid():N}.tmp", "tempignoredtoken");
+            await Task.Delay(350);
+            Assert.Equal(runsBefore, watcher.ReindexRuns);
+            Assert.Equal(0, engine.Search("tempignoredtoken").TotalHits);
         }
         finally
         {
             await watcher.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task WatcherIgnoresOutOfRootSymlinkEscapesAndCoordinatesReindex()
+    {
+        var outsideDir = Path.Combine(Path.GetTempPath(), $"lexicon-watch-out-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(outsideDir);
+        try
+        {
+            var outsideFile = Path.Combine(outsideDir, "outside.md");
+            await File.WriteAllTextAsync(outsideFile, "# Outside\nsecretwatchescape");
+            var linkPath = Path.Combine(_tempRoot, "escape-link.md");
+            File.CreateSymbolicLink(linkPath, outsideFile);
+
+            var indexPath = Path.Combine(_tempRoot, "coord.lex");
+            using var engine = new SearchEngine();
+            using var coordinator = new ReindexCoordinator();
+            IncrementalIndexer.IndexDirectory(engine.Index, _tempRoot);
+            IndexSerializer.Save(engine.Index, indexPath);
+
+            var options = new LexiconApiOptions
+            {
+                RootPath = _tempRoot,
+                IndexPath = indexPath,
+                Watch = true,
+                WatchDebounceMs = 80
+            };
+
+            using var watcher = new IndexWatchService(engine, options, NullLogger<IndexWatchService>.Instance, coordinator);
+            await watcher.StartAsync(CancellationToken.None);
+            try
+            {
+                // Hold coordinator briefly to verify watcher does not deadlock or corrupt state.
+                await coordinator.EnterAsync(CancellationToken.None);
+                try
+                {
+                    await File.WriteAllTextAsync(outsideFile, "# Outside\nsecretwatchescape updated");
+                    await File.WriteAllTextAsync(Path.Combine(_tempRoot, "coord.md"), "# Coord\ncoordinatedtoken");
+                }
+                finally
+                {
+                    coordinator.Release();
+                }
+
+                await WaitUntilAsync(() => engine.Search("coordinatedtoken").TotalHits == 1, timeoutMs: 4000);
+                Assert.Equal(0, engine.Search("secretwatchescape").TotalHits);
+                Assert.True(watcher.ReindexRuns >= 1);
+            }
+            finally
+            {
+                await watcher.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(outsideDir))
+            {
+                Directory.Delete(outsideDir, recursive: true);
+            }
         }
     }
 

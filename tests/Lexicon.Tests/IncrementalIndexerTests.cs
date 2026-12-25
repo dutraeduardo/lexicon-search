@@ -70,4 +70,51 @@ public sealed class IncrementalIndexerTests
             }
         }
     }
+
+    [Fact]
+    public void SkipsEscapingFileSymlinksAndDirectorySymlinkLoops()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"lexicon-sym-{Guid.NewGuid():N}");
+        var outsideDir = Path.Combine(Path.GetTempPath(), $"lexicon-out-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        Directory.CreateDirectory(outsideDir);
+
+        try
+        {
+            var safeFile = Path.Combine(tempDir, "safe.md");
+            var secretFile = Path.Combine(outsideDir, "secret.md");
+            File.WriteAllText(safeFile, "# Safe\nValid internal document.");
+            File.WriteAllText(secretFile, "# Secret\nconfidentialescapetoken");
+
+            var fileLink = Path.Combine(tempDir, "escape.md");
+            var dirLink = Path.Combine(tempDir, "loop");
+            File.CreateSymbolicLink(fileLink, secretFile);
+            Directory.CreateSymbolicLink(dirLink, tempDir);
+
+            using var index = new InvertedIndex();
+            var report = IncrementalIndexer.IndexDirectory(index, tempDir);
+
+            Assert.Equal(1, report.TotalDocuments);
+            Assert.True(report.Skipped >= 1);
+
+            using var engine = new SearchEngine(index);
+            Assert.Equal(1, engine.Search("internal").TotalHits);
+            Assert.Equal(0, engine.Search("confidentialescapetoken").TotalHits);
+
+            Assert.False(DocumentParser.IsContainedInRoot(tempDir, tempDir + "2/file.md"));
+            Assert.False(DocumentParser.TryParse(tempDir, secretFile, out _));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+
+            if (Directory.Exists(outsideDir))
+            {
+                Directory.Delete(outsideDir, recursive: true);
+            }
+        }
+    }
 }

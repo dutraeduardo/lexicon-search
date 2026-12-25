@@ -108,6 +108,20 @@ public sealed class QueryParserTests
         Assert.Equal(0, negatedDiacritic.TotalHits);
     }
 
+    [Fact]
+    public void StripsControlCharsDeduplicatesClausesAndGuardsNanPhraseBoost()
+    {
+        var parsed = QueryParser.Parse("\"inverted index\" \"INVERTED INDEX\" -legacy -LEGACY bm25\0score");
+        Assert.Single(parsed.Phrases);
+        Assert.Single(parsed.ExcludedTerms);
+        Assert.Equal(["bm25", "score"], parsed.Terms);
+
+        using var engine = CreateSampleEngine();
+        var nanResult = engine.Search("\"inverted index\"", new SearchOptions { PhraseBoost = double.NaN });
+        Assert.Equal(2, nanResult.TotalHits);
+        Assert.All(nanResult.Hits, hit => Assert.True(double.IsFinite(hit.Score) && hit.Score > 0));
+    }
+
     private static SearchEngine CreateSampleEngine()
     {
         var engine = new SearchEngine();

@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace Lexicon.Api;
 
 /// <summary>
@@ -7,6 +10,29 @@ namespace Lexicon.Api;
 /// </summary>
 public static class PlaygroundHtml
 {
+    /// <summary>
+    /// Precomputed strict <c>Content-Security-Policy</c> header allowing only the exact
+    /// inline script hash (no <c>'unsafe-inline'</c> in <c>script-src</c>).
+    /// </summary>
+    public static string ContentSecurityPolicy { get; } = BuildCspHeader();
+
+    private static string BuildCspHeader()
+    {
+        const string openTag = "<script>";
+        const string closeTag = "</script>";
+        var start = Page.IndexOf(openTag, StringComparison.Ordinal);
+        var end = Page.IndexOf(closeTag, start + openTag.Length, StringComparison.Ordinal);
+        if (start < 0 || end <= start)
+        {
+            throw new InvalidOperationException("Inline script block not found in PlaygroundHtml.Page.");
+        }
+
+        var scriptBody = Page[(start + openTag.Length)..end];
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(scriptBody));
+        var hashB64 = Convert.ToBase64String(hash);
+        return $"default-src 'none'; script-src 'sha256-{hashB64}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    }
+
     /// <summary>
     /// Minimalist single-page HTML document with inline CSS and vanilla JavaScript.
     /// Loads zero external resources and escapes all dynamic content before DOM insertion.
@@ -447,10 +473,20 @@ public static class PlaygroundHtml
         try {
           const url = `/api/v1/search?q=${encodeURIComponent(q)}&limit=20&fuzzy=${fuzzy}`;
           const res = await fetch(url);
-          const data = await res.json();
+          let data = null;
+          try {
+            data = await res.json();
+          } catch {
+            data = null;
+          }
           if (!res.ok) {
             meta.className = "meta error";
-            meta.textContent = data.error || "Search request failed.";
+            meta.textContent = (data && data.error) || `Search request failed (HTTP ${res.status}).`;
+            return;
+          }
+          if (!data) {
+            meta.className = "meta error";
+            meta.textContent = "Unexpected non-JSON response from API.";
             return;
           }
           meta.textContent = `${data.total_hits} hit(s) in ${Number(data.latency_ms).toFixed(3)} ms`;

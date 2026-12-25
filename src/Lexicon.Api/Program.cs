@@ -90,6 +90,7 @@ else
 
 builder.Services.AddSingleton(apiOptions);
 builder.Services.AddSingleton(new SearchEngine(initialIndex));
+builder.Services.AddSingleton<ReindexCoordinator>();
 builder.Services.AddHostedService<IndexWatchService>();
 
 var app = builder.Build();
@@ -97,8 +98,19 @@ var app = builder.Build();
 // Security hardening headers on every response.
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    var headers = context.Response.Headers;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Referrer-Policy"] = "no-referrer";
+    headers["X-Frame-Options"] = "DENY";
+    headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), interest-cohort=()";
+    headers["Cross-Origin-Opener-Policy"] = "same-origin";
+    headers["Cross-Origin-Resource-Policy"] = "same-origin";
+    headers["Content-Security-Policy"] = PlaygroundHtml.ContentSecurityPolicy;
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        headers["Cache-Control"] = "no-store";
+    }
+
     await next();
 });
 
@@ -120,33 +132,43 @@ app.MapGet("/openapi.json", () => Results.Ok(OpenApiSpec.Build()));
 
 app.MapGet("/api/v1/search", (HttpRequest request, SearchEngine engine) =>
 {
-    var q = request.Query["q"].ToString().Trim();
-    if (q.Length == 0 || q.Length > 256)
+    if (!TryReadSingleQueryParam(request, "q", out var qRaw))
     {
         return Results.BadRequest(new
         {
             schema_version = 1,
-            error = "Query parameter 'q' is required and must be between 1 and 256 characters."
+            error = "Query parameter 'q' must be provided at most once."
         });
     }
 
-    if (!TryParseLimit(request.Query["limit"].ToString(), defaultValue: 10, out var limit))
+    var q = qRaw.Trim();
+    if (q.Length == 0 || q.Length > 256 || ContainsControlCharacters(q))
     {
         return Results.BadRequest(new
         {
             schema_version = 1,
-            error = "Query parameter 'limit' must be an integer between 1 and 50."
+            error = "Query parameter 'q' is required, must be 1..256 characters, and must not contain control characters."
+        });
+    }
+
+    if (!TryReadSingleQueryParam(request, "limit", out var limitRaw) ||
+        !TryParseLimit(limitRaw, defaultValue: 10, out var limit))
+    {
+        return Results.BadRequest(new
+        {
+            schema_version = 1,
+            error = "Query parameter 'limit' must be a single integer between 1 and 50."
         });
     }
 
     var fuzzy = true;
-    var fuzzyRaw = request.Query["fuzzy"].ToString();
-    if (!string.IsNullOrWhiteSpace(fuzzyRaw) && !bool.TryParse(fuzzyRaw, out fuzzy))
+    if (!TryReadSingleQueryParam(request, "fuzzy", out var fuzzyRaw) ||
+        (!string.IsNullOrWhiteSpace(fuzzyRaw) && !bool.TryParse(fuzzyRaw, out fuzzy)))
     {
         return Results.BadRequest(new
         {
             schema_version = 1,
-            error = "Query parameter 'fuzzy' must be 'true' or 'false'."
+            error = "Query parameter 'fuzzy' must be a single 'true' or 'false' value."
         });
     }
 
@@ -170,22 +192,32 @@ app.MapGet("/api/v1/search", (HttpRequest request, SearchEngine engine) =>
 
 app.MapGet("/api/v1/suggest", (HttpRequest request, SearchEngine engine) =>
 {
-    var prefix = request.Query["prefix"].ToString().Trim();
-    if (prefix.Length == 0 || prefix.Length > 256)
+    if (!TryReadSingleQueryParam(request, "prefix", out var prefixRaw))
     {
         return Results.BadRequest(new
         {
             schema_version = 1,
-            error = "Query parameter 'prefix' is required and must be between 1 and 256 characters."
+            error = "Query parameter 'prefix' must be provided at most once."
         });
     }
 
-    if (!TryParseLimit(request.Query["limit"].ToString(), defaultValue: 8, out var limit))
+    var prefix = prefixRaw.Trim();
+    if (prefix.Length == 0 || prefix.Length > 256 || ContainsControlCharacters(prefix))
     {
         return Results.BadRequest(new
         {
             schema_version = 1,
-            error = "Query parameter 'limit' must be an integer between 1 and 50."
+            error = "Query parameter 'prefix' is required, must be 1..256 characters, and must not contain control characters."
+        });
+    }
+
+    if (!TryReadSingleQueryParam(request, "limit", out var limitRaw) ||
+        !TryParseLimit(limitRaw, defaultValue: 8, out var limit))
+    {
+        return Results.BadRequest(new
+        {
+            schema_version = 1,
+            error = "Query parameter 'limit' must be a single integer between 1 and 50."
         });
     }
 
@@ -217,7 +249,7 @@ app.MapGet("/api/v1/stats", (SearchEngine engine) =>
     });
 });
 
-app.MapPost("/api/v1/index", (SearchEngine engine, LexiconApiOptions opts) =>
+app.MapPost("/api/v1/index", async (SearchEngine engine, LexiconApiOptions opts, ReindexCoordinator coordinator, CancellationToken cancellationToken) =>
 {
     // Strict security boundary: only index the server-configured RootPath.
     var root = string.IsNullOrWhiteSpace(opts.RootPath)
@@ -233,33 +265,67 @@ app.MapPost("/api/v1/index", (SearchEngine engine, LexiconApiOptions opts) =>
         });
     }
 
-    var extFilter = opts.Extensions.Length > 0 ? opts.Extensions : null;
-    var report = IncrementalIndexer.IndexDirectory(engine.Index, root, extFilter);
-
-    var indexPath = string.IsNullOrWhiteSpace(opts.IndexPath)
-        ? configuredIndexPath
-        : Path.GetFullPath(opts.IndexPath);
-
-    if (!string.IsNullOrEmpty(indexPath))
+    await coordinator.EnterAsync(cancellationToken);
+    try
     {
-        IndexSerializer.Save(engine.Index, indexPath);
+        var extFilter = opts.Extensions.Length > 0 ? opts.Extensions : null;
+        var report = IncrementalIndexer.IndexDirectory(engine.Index, root, extFilter);
+
+        var indexPath = string.IsNullOrWhiteSpace(opts.IndexPath)
+            ? configuredIndexPath
+            : Path.GetFullPath(opts.IndexPath);
+
+        if (!string.IsNullOrEmpty(indexPath))
+        {
+            IndexSerializer.Save(engine.Index, indexPath);
+        }
+
+        return Results.Ok(new
+        {
+            schema_version = 1,
+            added = report.Added,
+            updated = report.Updated,
+            removed = report.Removed,
+            unchanged = report.Unchanged,
+            skipped = report.Skipped,
+            total_documents = report.TotalDocuments,
+            unique_terms = report.UniqueTerms,
+            elapsed_ms = report.ElapsedMs
+        });
     }
-
-    return Results.Ok(new
+    finally
     {
-        schema_version = 1,
-        added = report.Added,
-        updated = report.Updated,
-        removed = report.Removed,
-        unchanged = report.Unchanged,
-        skipped = report.Skipped,
-        total_documents = report.TotalDocuments,
-        unique_terms = report.UniqueTerms,
-        elapsed_ms = report.ElapsedMs
-    });
+        coordinator.Release();
+    }
 });
 
 app.Run();
+
+static bool TryReadSingleQueryParam(HttpRequest request, string key, out string value)
+{
+    var values = request.Query[key];
+    if (values.Count > 1)
+    {
+        value = string.Empty;
+        return false;
+    }
+
+    value = values.Count == 1 ? (values[0] ?? string.Empty) : string.Empty;
+    return true;
+}
+
+static bool ContainsControlCharacters(string value)
+{
+    foreach (var ch in value)
+    {
+        if (char.IsControl(ch))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 static bool TryParseLimit(string raw, int defaultValue, out int limit)
 {

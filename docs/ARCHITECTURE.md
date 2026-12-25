@@ -75,11 +75,15 @@ Default parameters: $k_1 = 1.2$, $b = 0.75$, fuzzy penalties $p(0) = 1.0$, $p(1)
 +---------------------------------------------------------------+
 ```
 
-Any magic mismatch, unsupported version, checksum failure, or truncation throws `InvalidDataException`.
+Any magic mismatch, unsupported version, checksum failure, oversized file (`> 256 MiB`), negative/unbounded count, duplicate `DocId`/path, unknown posting `DocId`, non-increasing delta, corrupt 7-bit varint, trailing unconsumed payload byte, or truncation throws `InvalidDataException`.
+
+Note: `PostingEntry.Positions[]` stores ordered token positions from the document `Body` field (which includes the Markdown H1 line and full file content in `DocumentParser.ParseContent`).
 
 ## Security Boundaries (`Lexicon.Api`)
 
-- **Path Traversal Protection:** `POST /api/v1/index` ignores any client-supplied body/query path and reindexes strictly the server-configured `Lexicon:RootPath` (`LEXICON_ROOT_PATH`).
-- **Input Validation:** `q` and `prefix` must be non-empty and $\le 256$ chars; `limit` must be an integer in `1..50`; invalid values return HTTP `400 Bad Request`.
-- **Response Hardening:** All responses include `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
-- **Safe Document Ingestion:** Skips files $> 2$ MiB, binary files (NUL byte in first 8 KiB), and build/VCS directories (`.git`, `node_modules`, `bin`, `obj`, `target`, `.godot`, etc.).
+- **Path Traversal & Symlink Protection:** `POST /api/v1/index` ignores any client-supplied body/query path and reindexes strictly the server-configured `Lexicon:RootPath` (`LEXICON_ROOT_PATH`). `DocumentParser.IsContainedInRoot` enforces trailing-separator-safe containment (blocking sibling-prefix collisions), `IncrementalIndexer` skips directory symlinks (preventing recursion loops), and file symlinks resolving outside root are rejected.
+- **Reindex Serialization:** Both `POST /api/v1/index` and `IndexWatchService` coordinate through `ReindexCoordinator` (`SemaphoreSlim(1, 1)`) so concurrent reindex/persist cycles never overwrite each other out of order.
+- **Input Validation:** `q` and `prefix` must be single-valued, non-empty, $\le 256$ chars, and free of control characters; `limit` must be a single integer in `1..50`; `fuzzy` must be a single boolean; invalid values return HTTP `400 Bad Request`.
+- **Response Hardening:** All responses include strict `Content-Security-Policy` (`default-src 'none'`, SHA-256 `script-src` hash, zero `'unsafe-inline'` scripts, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Responses under `/api/*` also include `Cache-Control: no-store`.
+- **Safe Document Ingestion:** Skips files $> 2$ MiB, binary files (NUL byte in first 8 KiB), escaping/dangling symlinks, and build/VCS directories (`.git`, `node_modules`, `bin`, `obj`, `target`, `.godot`, etc.).
+- **Safe Binary Loading:** `IndexSerializer.Load` enforces `MaxIndexFileSizeBytes` (256 MiB), validates all counts/deltas/references/trailing bytes, and maps malformed payloads strictly to `InvalidDataException`.

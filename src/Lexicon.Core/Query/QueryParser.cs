@@ -66,6 +66,8 @@ public static class QueryParser
         var extensions = new List<string>();
         var pathFilters = new List<string>();
 
+        var seenPhrase = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenExcluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenPath = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -74,8 +76,8 @@ public static class QueryParser
 
         while (i < len)
         {
-            // Skip leading whitespace.
-            while (i < len && char.IsWhiteSpace(rawQuery[i]))
+            // Skip leading whitespace and ASCII control characters.
+            while (i < len && (char.IsWhiteSpace(rawQuery[i]) || char.IsControl(rawQuery[i])))
             {
                 i++;
             }
@@ -89,7 +91,7 @@ public static class QueryParser
             if (rawQuery[i] == '"')
             {
                 var phrase = ReadQuoted(rawQuery, ref i);
-                if (!string.IsNullOrWhiteSpace(phrase))
+                if (!string.IsNullOrWhiteSpace(phrase) && seenPhrase.Add(phrase))
                 {
                     phrases.Add(phrase);
                 }
@@ -98,13 +100,13 @@ public static class QueryParser
             }
 
             // Negated clause starting with '-' (e.g. -legacy or -"old api").
-            if (rawQuery[i] == '-' && i + 1 < len && !char.IsWhiteSpace(rawQuery[i + 1]))
+            if (rawQuery[i] == '-' && i + 1 < len && !char.IsWhiteSpace(rawQuery[i + 1]) && !char.IsControl(rawQuery[i + 1]))
             {
                 i++;
                 if (rawQuery[i] == '"')
                 {
                     var negPhrase = ReadQuoted(rawQuery, ref i);
-                    if (!string.IsNullOrWhiteSpace(negPhrase))
+                    if (!string.IsNullOrWhiteSpace(negPhrase) && seenExcluded.Add(negPhrase))
                     {
                         excluded.Add(negPhrase);
                     }
@@ -112,7 +114,7 @@ public static class QueryParser
                 else
                 {
                     var negToken = ReadToken(rawQuery, ref i);
-                    if (!string.IsNullOrWhiteSpace(negToken))
+                    if (!string.IsNullOrWhiteSpace(negToken) && seenExcluded.Add(negToken))
                     {
                         excluded.Add(negToken);
                     }
@@ -174,7 +176,10 @@ public static class QueryParser
                 continue;
             }
 
-            sb.Append(ch);
+            if (!char.IsControl(ch))
+            {
+                sb.Append(ch);
+            }
         }
 
         return sb.ToString().Trim();
@@ -183,7 +188,7 @@ public static class QueryParser
     private static string ReadToken(string input, ref int index)
     {
         var start = index;
-        while (index < input.Length && !char.IsWhiteSpace(input[index]) && input[index] != '"')
+        while (index < input.Length && !char.IsWhiteSpace(input[index]) && !char.IsControl(input[index]) && input[index] != '"')
         {
             index++;
         }

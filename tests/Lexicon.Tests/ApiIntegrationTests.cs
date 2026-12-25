@@ -80,7 +80,7 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
-        Assert.Equal("0.2.0", openApiJson.GetProperty("info").GetProperty("version").GetString());
+        Assert.Equal("0.2.1", openApiJson.GetProperty("info").GetProperty("version").GetString());
 
         var playground = await _client.GetAsync("/");
         Assert.Equal(HttpStatusCode.OK, playground.StatusCode);
@@ -105,6 +105,12 @@ public sealed class ApiIntegrationTests : IDisposable
     [InlineData("/api/v1/search?q=bm25&fuzzy=maybe")]
     [InlineData("/api/v1/suggest?prefix=")]
     [InlineData("/api/v1/suggest?prefix=bm&limit=51")]
+    [InlineData("/api/v1/search?q=bm25&q=trie")]
+    [InlineData("/api/v1/search?q=bm25&limit=5&limit=10")]
+    [InlineData("/api/v1/search?q=bm25&fuzzy=true&fuzzy=false")]
+    [InlineData("/api/v1/search?q=bm25%00test")]
+    [InlineData("/api/v1/suggest?prefix=pre&prefix=bm")]
+    [InlineData("/api/v1/suggest?prefix=bm%00")]
     public async Task InvalidQueryParametersReturnBadRequest(string url)
     {
         var response = await _client.GetAsync(url);
@@ -126,6 +132,20 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Contains("nosniff", nosniff);
         Assert.True(response.Headers.TryGetValues("Referrer-Policy", out var referrer));
         Assert.Contains("no-referrer", referrer);
+        Assert.True(response.Headers.TryGetValues("X-Frame-Options", out var xfo));
+        Assert.Contains("DENY", xfo);
+        Assert.True(response.Headers.TryGetValues("Permissions-Policy", out var pp));
+        Assert.Contains(pp, v => v.Contains("camera=()", StringComparison.Ordinal));
+        Assert.True(response.Headers.TryGetValues("Cross-Origin-Opener-Policy", out var coop));
+        Assert.Contains("same-origin", coop);
+        Assert.True(response.Headers.TryGetValues("Cross-Origin-Resource-Policy", out var corp));
+        Assert.Contains("same-origin", corp);
+        Assert.True(response.Headers.TryGetValues("Content-Security-Policy", out var cspValues));
+        var csp = string.Join(';', cspValues);
+        Assert.Contains("default-src 'none'", csp);
+        Assert.Contains("script-src 'sha256-", csp);
+        Assert.DoesNotContain("script-src 'unsafe-inline'", csp);
+        Assert.Contains("frame-ancestors 'none'", csp);
     }
 
     public void Dispose()

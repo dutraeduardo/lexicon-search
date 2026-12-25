@@ -2,6 +2,28 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
+## [0.2.1] - 2026-12-25
+
+### Security & Integrity Hardening
+- **Symlink & Path Containment (`DocumentParser.cs`, `IncrementalIndexer.cs`):**
+  - Added `DocumentParser.IsContainedInRoot` (trailing-separator-safe prefix check blocking sibling-prefix collisions like `/tmp/app` vs. `/tmp/app2`) and `DocumentParser.IsSafeFileInRoot`.
+  - Directory symlinks/reparse points are skipped during recursive indexing to prevent infinite recursion loops and root escapes; file symlinks resolving outside the configured root are skipped safely.
+- **Binary Serializer Hardening (`IndexSerializer.cs`):**
+  - Added `MaxIndexFileSizeBytes` (256 MiB) cap on `Load`, validated all counts/lengths/frequencies/file sizes against negative and unbounded values, enforced unique `DocId`/paths, strictly increasing `DocId`/position deltas, valid posting `DocId` references, and exact `ms.Position == bodyLength` (no trailing garbage inside checksummed body).
+  - Wrapped `FormatException`, `ArgumentOutOfRangeException`, and `OverflowException` into `InvalidDataException` while keeping `LEXI` v1 backwards-compatible.
+- **Watcher Race & Loop Fixes (`IndexWatchService.cs`, `ReindexCoordinator.cs`):**
+  - Fixed atomic temp-file exclusion to match `IndexSerializer`'s real `{indexPath}.{guid}.tmp` naming pattern.
+  - Enforced strict root containment and symlink-escape filtering in `ShouldIgnorePath` (while keeping deletion events inside root working).
+  - Made `ReindexRuns` atomic (`Interlocked.Increment` + `Volatile.Read`), eliminated timer/disposal races and `ExecuteSynchronously` lock re-entrancy, and introduced `ReindexCoordinator` to serialize `IndexWatchService` and `POST /api/v1/index`.
+- **Query Parser & Engine Guards (`QueryParser.cs`, `SearchEngine.cs`):**
+  - Filtered ASCII control characters cleanly and deduplicated repeated phrases and exclusions (case-insensitive).
+  - Guarded `SearchOptions.PhraseBoost` against `NaN`/`Infinity` values.
+- **API & Playground Hardening (`Program.cs`, `PlaygroundHtml.cs`, `OpenApiSpec.cs`):**
+  - Added strict `Content-Security-Policy` with precomputed SHA-256 hash in `script-src` (zero `'unsafe-inline'` for scripts), `X-Frame-Options: DENY`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store` on `/api/*`.
+  - Rejected duplicate query parameters (`Count > 1`) and control characters with HTTP `400 Bad Request`.
+  - Hardened `PlaygroundHtml` error handling for non-JSON API error bodies; bumped OpenAPI version to `0.2.1`.
+- **SDD, Harness & Tests:** Added `specs/005-security-and-integrity-hardening.spec.md`, tightened `scripts/harness-check.mjs` (`GenerateDocumentationFile`, `Content-Security-Policy`, `X-Frame-Options`), extended `harness/traceability.json` (`AC-01..AC-22`), and grew the xUnit suite to **52/52 PASS**.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

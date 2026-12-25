@@ -16,17 +16,20 @@ public sealed class IndexWatchService : BackgroundService
     private readonly SearchEngine _engine;
     private readonly LexiconApiOptions _options;
     private readonly ILogger<IndexWatchService> _logger;
-    private readonly SemaphoreSlim _reindexGate = new(1, 1);
+    private readonly ReindexCoordinator _coordinator;
+    private readonly bool _ownsCoordinator;
     private readonly object _debounceLock = new();
 
     private FileSystemWatcher? _watcher;
     private Timer? _debounceTimer;
-    private CancellationToken _stoppingToken;
+    private CancellationTokenSource? _shutdownCts;
+    private Task _activeReindexTask = Task.CompletedTask;
     private HashSet<string> _allowedExtensions = new(StringComparer.OrdinalIgnoreCase);
     private string _normalizedRoot = string.Empty;
     private string _normalizedIndexPath = string.Empty;
     private int _debounceMs;
     private int _pendingChanges;
+    private int _reindexRuns;
     private bool _disposed;
 
     /// <summary>
@@ -35,20 +38,32 @@ public sealed class IndexWatchService : BackgroundService
     /// <param name="engine">Shared search engine whose index will be updated incrementally.</param>
     /// <param name="options">API options controlling watch mode, root path, extensions, and debounce.</param>
     /// <param name="logger">Structured logger instance.</param>
+    /// <param name="coordinator">Optional shared coordinator serializing reindex cycles with <c>POST /api/v1/index</c>.</param>
     public IndexWatchService(
         SearchEngine engine,
         LexiconApiOptions options,
-        ILogger<IndexWatchService> logger)
+        ILogger<IndexWatchService> logger,
+        ReindexCoordinator? coordinator = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        if (coordinator is null)
+        {
+            _coordinator = new ReindexCoordinator();
+            _ownsCoordinator = true;
+        }
+        else
+        {
+            _coordinator = coordinator;
+            _ownsCoordinator = false;
+        }
     }
 
     /// <summary>
     /// Gets the total number of debounced reindexing passes completed by this service.
     /// </summary>
-    public int ReindexRuns { get; private set; }
+    public int ReindexRuns => Volatile.Read(ref _reindexRuns);
 
     /// <summary>
     /// Starts the <see cref="FileSystemWatcher"/> when <see cref="LexiconApiOptions.Watch"/> is enabled
@@ -57,7 +72,7 @@ public sealed class IndexWatchService : BackgroundService
     /// <param name="stoppingToken">Cancellation token signaled on host shutdown.</param>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _stoppingToken = stoppingToken;
+        _shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
 
         if (!_options.Watch)
         {
@@ -115,7 +130,7 @@ public sealed class IndexWatchService : BackgroundService
         }
         finally
         {
-            StopWatcher();
+            await StopWatcherAsync().ConfigureAwait(false);
         }
     }
 
@@ -162,12 +177,21 @@ public sealed class IndexWatchService : BackgroundService
             return true;
         }
 
-        // Never trigger reindexing loops when the persisted .lex file itself is written.
-        if (!string.IsNullOrEmpty(_normalizedIndexPath) &&
-            (normalizedFull.Equals(_normalizedIndexPath, StringComparison.OrdinalIgnoreCase) ||
-             normalizedFull.StartsWith(_normalizedIndexPath + ".tmp", StringComparison.OrdinalIgnoreCase)))
+        if (!DocumentParser.IsContainedInRoot(_normalizedRoot, normalizedFull))
         {
             return true;
+        }
+
+        // Never trigger reindexing loops when the persisted .lex file or its atomic .<guid>.tmp sibling is written.
+        if (!string.IsNullOrEmpty(_normalizedIndexPath))
+        {
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (normalizedFull.Equals(_normalizedIndexPath, cmp) ||
+                (normalizedFull.StartsWith(_normalizedIndexPath + ".", cmp) &&
+                 normalizedFull.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
         }
 
         var relative = Path.GetRelativePath(_normalizedRoot, normalizedFull).Replace('\\', '/');
@@ -186,10 +210,37 @@ public sealed class IndexWatchService : BackgroundService
             return true;
         }
 
-        // Allow directory-level events (empty extension) to pass through when deletions/renames happen.
+        // Skip symlinks pointing outside RootPath while allowing deletion events inside RootPath.
+        try
+        {
+            if (File.Exists(normalizedFull))
+            {
+                var fileInfo = new FileInfo(normalizedFull);
+                if (!DocumentParser.IsSafeFileInRoot(_normalizedRoot, fileInfo))
+                {
+                    return true;
+                }
+            }
+            else if (Directory.Exists(normalizedFull))
+            {
+                var dirInfo = new DirectoryInfo(normalizedFull);
+                if (dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+
+        // Allow directory-level deletion/rename events (empty extension) to purge stale indexed entries.
         if (ext.Length == 0)
         {
-            return Directory.Exists(normalizedFull);
+            return false;
         }
 
         return !_allowedExtensions.Contains(ext);
@@ -199,31 +250,63 @@ public sealed class IndexWatchService : BackgroundService
     {
         lock (_debounceLock)
         {
-            if (_disposed || _stoppingToken.IsCancellationRequested || _debounceTimer is null)
+            if (_disposed || _debounceTimer is null || _shutdownCts is null || _shutdownCts.IsCancellationRequested)
             {
                 return;
             }
 
             Interlocked.Increment(ref _pendingChanges);
-            _debounceTimer.Change(_debounceMs, Timeout.Infinite);
+            try
+            {
+                _debounceTimer.Change(_debounceMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Disposed concurrently during host shutdown.
+            }
         }
     }
 
     private void OnDebounceElapsed(object? state)
     {
-        if (_disposed || _stoppingToken.IsCancellationRequested)
+        Task? toRun = null;
+        lock (_debounceLock)
+        {
+            if (_disposed || _shutdownCts is null || _shutdownCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var token = _shutdownCts.Token;
+            toRun = _activeReindexTask.ContinueWith(
+                _ => RunReindex(token),
+                token,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            _activeReindexTask = toRun;
+        }
+    }
+
+    private void RunReindex(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
         {
             return;
         }
 
-        _ = Task.Run(RunReindexAsync, _stoppingToken);
-    }
-
-    private async Task RunReindexAsync()
-    {
-        if (!await _reindexGate.WaitAsync(0, _stoppingToken).ConfigureAwait(false))
+        bool entered;
+        try
         {
-            // Another reindex is currently running; reschedule so trailing edits are not lost.
+            entered = _coordinator.TryEnter();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        if (!entered)
+        {
+            // Another reindex (watcher or POST /api/v1/index) is running; reschedule so trailing edits are not lost.
             ScheduleReindex();
             return;
         }
@@ -231,7 +314,7 @@ public sealed class IndexWatchService : BackgroundService
         try
         {
             var events = Interlocked.Exchange(ref _pendingChanges, 0);
-            if (events == 0)
+            if (events == 0 || cancellationToken.IsCancellationRequested)
             {
                 return;
             }
@@ -245,9 +328,9 @@ public sealed class IndexWatchService : BackgroundService
                 IndexSerializer.Save(_engine.Index, _normalizedIndexPath);
             }
 
-            ReindexRuns++;
+            var runs = Interlocked.Increment(ref _reindexRuns);
             _logger.LogInformation(
-                "Auto-reindexed {RootPath}: added={Added} updated={Updated} removed={Removed} unchanged={Unchanged} total_docs={TotalDocuments} elapsed_ms={ElapsedMs:F2} (events={EventCount})",
+                "Auto-reindexed {RootPath}: added={Added} updated={Updated} removed={Removed} unchanged={Unchanged} total_docs={TotalDocuments} elapsed_ms={ElapsedMs:F2} (events={EventCount}, runs={Runs})",
                 _normalizedRoot,
                 report.Added,
                 report.Updated,
@@ -255,7 +338,8 @@ public sealed class IndexWatchService : BackgroundService
                 report.Unchanged,
                 report.TotalDocuments,
                 report.ElapsedMs,
-                events);
+                events,
+                runs);
         }
         catch (OperationCanceledException)
         {
@@ -267,7 +351,33 @@ public sealed class IndexWatchService : BackgroundService
         }
         finally
         {
-            _reindexGate.Release();
+            try
+            {
+                _coordinator.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Coordinator disposed during shutdown.
+            }
+        }
+    }
+
+    private async Task StopWatcherAsync()
+    {
+        StopWatcher();
+        Task pending;
+        lock (_debounceLock)
+        {
+            pending = _activeReindexTask;
+        }
+
+        try
+        {
+            await pending.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on shutdown.
         }
     }
 
@@ -275,7 +385,23 @@ public sealed class IndexWatchService : BackgroundService
     {
         lock (_debounceLock)
         {
-            _debounceTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            try
+            {
+                _debounceTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
+
+            try
+            {
+                _shutdownCts?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed.
+            }
         }
 
         if (_watcher is not null)
@@ -296,6 +422,7 @@ public sealed class IndexWatchService : BackgroundService
     /// </summary>
     public override void Dispose()
     {
+        Task pending;
         lock (_debounceLock)
         {
             if (_disposed)
@@ -306,10 +433,26 @@ public sealed class IndexWatchService : BackgroundService
             _disposed = true;
             _debounceTimer?.Dispose();
             _debounceTimer = null;
+            pending = _activeReindexTask;
         }
 
         StopWatcher();
-        _reindexGate.Dispose();
+        try
+        {
+            pending.GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected during disposal.
+        }
+
+        _shutdownCts?.Dispose();
+        _shutdownCts = null;
+        if (_ownsCoordinator)
+        {
+            _coordinator.Dispose();
+        }
+
         base.Dispose();
     }
 }

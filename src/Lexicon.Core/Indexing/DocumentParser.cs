@@ -60,10 +60,16 @@ public static class DocumentParser
     public static bool TryParse(string rootDirectory, string filePath, out ParsedDocument? document)
     {
         document = null;
+        var fullRoot = Path.GetFullPath(rootDirectory);
+        if (!IsContainedInRoot(fullRoot, filePath))
+        {
+            return false;
+        }
+
         try
         {
             var info = new FileInfo(filePath);
-            if (!info.Exists || info.Length > MaxFileSizeBytes)
+            if (!info.Exists || !IsSafeFileInRoot(fullRoot, info) || info.Length > MaxFileSizeBytes)
             {
                 return false;
             }
@@ -75,7 +81,7 @@ public static class DocumentParser
             }
 
             var content = Encoding.UTF8.GetString(bytes);
-            var relativePath = Path.GetRelativePath(rootDirectory, filePath).Replace('\\', '/');
+            var relativePath = Path.GetRelativePath(fullRoot, Path.GetFullPath(filePath)).Replace('\\', '/');
             var hash = HashUtility.Fnv1a64(bytes);
 
             document = ParseContent(relativePath, content, info.Length, info.LastWriteTimeUtc.Ticks, hash);
@@ -164,6 +170,89 @@ public static class DocumentParser
             fileSizeBytes,
             lastWriteUtcTicks,
             contentHash);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="candidatePath"/> resolves inside
+    /// <paramref name="rootDirectory"/> (safe against sibling-prefix collisions such as
+    /// <c>/tmp/app</c> vs. <c>/tmp/app2</c>).
+    /// </summary>
+    /// <param name="rootDirectory">Base root directory path.</param>
+    /// <param name="candidatePath">Candidate file or directory path to test.</param>
+    /// <returns><see langword="true"/> if contained within or equal to the root directory.</returns>
+    public static bool IsContainedInRoot(string rootDirectory, string candidatePath)
+    {
+        if (string.IsNullOrWhiteSpace(rootDirectory) || string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        string fullRoot;
+        string fullCandidate;
+        try
+        {
+            fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDirectory));
+            fullCandidate = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidatePath));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (fullCandidate.Equals(fullRoot, comparison))
+        {
+            return true;
+        }
+
+        var rootWithSep = fullRoot + Path.DirectorySeparatorChar;
+        return fullCandidate.StartsWith(rootWithSep, comparison);
+    }
+
+    /// <summary>
+    /// Validates that a file entry is contained within <paramref name="rootDirectory"/> and,
+    /// if it is a symbolic link, that its final target also resolves inside <paramref name="rootDirectory"/>.
+    /// </summary>
+    /// <param name="rootDirectory">Normalized root directory path.</param>
+    /// <param name="info">File metadata to validate.</param>
+    /// <returns><see langword="true"/> if safe to read; otherwise <see langword="false"/>.</returns>
+    public static bool IsSafeFileInRoot(string rootDirectory, FileInfo info)
+    {
+        if (!IsContainedInRoot(rootDirectory, info.FullName))
+        {
+            return false;
+        }
+
+        if (info.LinkTarget is null && (info.Attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return true;
+        }
+
+        try
+        {
+            var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
+            if (resolved is null || !resolved.Exists)
+            {
+                return false;
+            }
+
+            if (IsContainedInRoot(rootDirectory, resolved.FullName))
+            {
+                return true;
+            }
+
+            // Handle cases where rootDirectory itself traverses a symlink (e.g. /var -> /private/var).
+            var rootInfo = new DirectoryInfo(rootDirectory);
+            var resolvedRoot = rootInfo.ResolveLinkTarget(returnFinalTarget: true);
+            return resolvedRoot is not null && IsContainedInRoot(resolvedRoot.FullName, resolved.FullName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
