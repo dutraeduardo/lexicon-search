@@ -39,6 +39,12 @@ public sealed record SearchOptions
     /// Gets the closing marker inserted around highlighted snippet terms.
     /// </summary>
     public string HighlightClose { get; init; } = "**";
+
+    /// <summary>
+    /// Gets the BM25F relevance multiplier applied to multi-term exact phrase matches.
+    /// Values greater than <c>1.0</c> boost documents where phrase terms appear adjacently in order.
+    /// </summary>
+    public double PhraseBoost { get; init; } = 1.6;
 }
 
 /// <summary>

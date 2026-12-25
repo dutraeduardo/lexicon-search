@@ -273,7 +273,7 @@ public static class Program
 
     private static void PrintUsage(TextWriter writer)
     {
-        writer.WriteLine("lexicon — Local full-text search engine (BM25F, Trie, Damerau-Levenshtein)");
+        writer.WriteLine("lexicon — Local full-text search engine (BM25F, Phrase, Trie, Damerau-Levenshtein)");
         writer.WriteLine();
         writer.WriteLine("Usage:");
         writer.WriteLine("  lexicon index <directory> [--out <file.lex>] [--ext .md,.cs,...] [--json]");
@@ -281,6 +281,12 @@ public static class Program
         writer.WriteLine("  lexicon suggest \"<prefix>\" [--index <file.lex>] [--limit 8] [--json]");
         writer.WriteLine("  lexicon stats [--index <file.lex>] [--json]");
         writer.WriteLine("  lexicon bench [--docs 2500] [--queries 500] [--json]");
+        writer.WriteLine();
+        writer.WriteLine("Query syntax:");
+        writer.WriteLine("  \"exact phrase\"   Match adjacent terms in order (BM25F phrase boost, no fuzzy)");
+        writer.WriteLine("  ext:md           Filter by file extension (repeatable, OR semantics)");
+        writer.WriteLine("  path:docs        Filter by relative path segment (case-insensitive)");
+        writer.WriteLine("  -term            Exclude documents containing term (or -\"exact phrase\")");
     }
 
     private static ParsedArgs ParseArgs(string[] args)

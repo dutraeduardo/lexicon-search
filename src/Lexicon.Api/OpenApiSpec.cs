@@ -14,11 +14,19 @@ public static class OpenApiSpec
         info = new
         {
             title = "Lexicon Search API",
-            version = "0.1.0",
-            description = "Local full-text search engine REST API backed by an inverted index, Okapi BM25F, prefix Trie, and Damerau-Levenshtein fuzzy matcher in pure C# .NET 9."
+            version = "0.2.0",
+            description = "Local full-text search engine REST API backed by an inverted index, Okapi BM25F, exact phrase search, inline ext:/path:/-term filters, prefix Trie, Damerau-Levenshtein fuzzy matcher, and optional FileSystemWatcher auto-reindexing in pure C# .NET 9."
         },
         paths = new Dictionary<string, object>
         {
+            ["/"] = new
+            {
+                get = new
+                {
+                    summary = "Self-contained HTML Search Playground",
+                    responses = new { _200 = new { description = "Minimalist local search playground page" } }
+                }
+            },
             ["/health"] = new
             {
                 get = new
@@ -31,7 +39,7 @@ public static class OpenApiSpec
             {
                 get = new
                 {
-                    summary = "Full-text BM25F search with optional fuzzy expansion",
+                    summary = "Full-text BM25F search with exact phrases (\"...\"), ext:/path:/-term filters, and optional fuzzy expansion",
                     parameters = new object[]
                     {
                         new { name = "q", @in = "query", required = true, schema = new { type = "string", minLength = 1, maxLength = 256 } },

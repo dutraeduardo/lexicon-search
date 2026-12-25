@@ -80,6 +80,22 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
+        Assert.Equal("0.2.0", openApiJson.GetProperty("info").GetProperty("version").GetString());
+
+        var playground = await _client.GetAsync("/");
+        Assert.Equal(HttpStatusCode.OK, playground.StatusCode);
+        AssertSecurityHeaders(playground);
+        Assert.Equal("text/html", playground.Content.Headers.ContentType?.MediaType);
+        var html = await playground.Content.ReadAsStringAsync();
+        Assert.Contains("lexicon-search", html);
+        Assert.Contains("/api/v1/suggest", html);
+        Assert.Contains("/api/v1/search", html);
+
+        var phrase = await _client.GetAsync("/api/v1/search?q=%22inverted%20index%22%20ext%3Amd");
+        Assert.Equal(HttpStatusCode.OK, phrase.StatusCode);
+        var phraseJson = await phrase.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, phraseJson.GetProperty("total_hits").GetInt32());
+        Assert.Equal("ranking.md", phraseJson.GetProperty("hits")[0].GetProperty("path").GetString());
     }
 
     [Theory]

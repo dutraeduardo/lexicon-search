@@ -14,6 +14,11 @@
     { "ac": "AC-10", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "IndexSerializerTests.SaveAndLoadPreservesRankingsAndSuggestions" },
     { "ac": "AC-11", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" },
     { "ac": "AC-12", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "ApiIntegrationTests.InvalidQueryParametersReturnBadRequest" },
-    { "ac": "AC-13", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "BenchmarkCliSmoke" }
+    { "ac": "AC-13", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "BenchmarkCliSmoke" },
+    { "ac": "AC-14", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "QueryParserTests.ParsesPhrasesFiltersExclusionsAndLooseTerms" },
+    { "ac": "AC-15", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "QueryParserTests.ExactPhraseMatchesAdjacentOrderAndRejectsReversedOrDistantTerms" },
+    { "ac": "AC-16", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "QueryParserTests.FiltersByExtensionPathAndExclusion" },
+    { "ac": "AC-17", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "IndexWatchServiceTests.WatcherDebouncesAndReindexesCreateModifyDeleteWhileIgnoringExcludedPaths" },
+    { "ac": "AC-18", "spec": "specs/004-query-parser-watch-and-playground.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" }
   ]
 }

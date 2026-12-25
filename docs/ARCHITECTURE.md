@@ -10,12 +10,15 @@
 
 | Operation | Structure / Algorithm | Time Complexity | Notes |
 | --- | --- | --- | --- |
+| Query parsing | Single-pass state scanner | $O(Q)$ | Extracts `"exact phrase"`, `ext:`, `path:`, `-term`, and loose terms |
 | Tokenization | Single-pass scanner + FormD | $O(C)$ | $C$ = input char count; fast ASCII path skips normalization allocation |
 | Document insert | Inverted postings (sorted `DocId`) | $O(T \log P + T \cdot L \cdot K)$ | $T$ unique doc terms, $P$ postings len, $K=16$ cached Trie top entries |
 | Exact search | Posting scan + BM25F + top-K sort | $O(\sum_{q} df_q + H \log H)$ | Snippets computed only for top `limit` hits |
+| Phrase search | Multi-pointer `DocId` & `Positions[]` scan | $O(\sum df_t + \sum |pos_t|)$ | Strict adjacency (`pos[i+1] == pos[i] + 1`), BM25F boost, no fuzzy |
 | Prefix suggest | `PrefixTrie` with per-node top-16 cache | $O(L + k)$ | Lazy rebuild after removals; heap/sort fallback when `limit > 16` |
 | Fuzzy lookup | Padded trigram index + Damerau-Levenshtein | $O(\text{cand} \cdot a \cdot b)$ | `stackalloc` DP rows for short terms; length-bucket fallback for `len <= 5` |
 | Incremental diff | `(Size, LastWriteUtcTicks)` + FNV-1a 64-bit | $O(F)$ stat / $O(M)$ read | Unchanged files are never read or re-tokenized |
+| Live watch | `FileSystemWatcher` + debounce timer | $O(1)$ enqueue / single-flight | `500 ms` default debounce; ignores VCS/build dirs and `.lex` files |
 | Atomic save | Memory buffer + FNV-1a + temp file move | $O(V + E)$ | `Flush(flushToDisk: true)` before `File.Move(..., overwrite: true)` |
 
 ## Concurrency Model

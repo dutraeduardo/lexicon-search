@@ -33,6 +33,31 @@ if (!string.IsNullOrWhiteSpace(envExt))
     apiOptions.Extensions = envExt.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }
 
+var envWatch = Environment.GetEnvironmentVariable("LEXICON_WATCH");
+if (!string.IsNullOrWhiteSpace(envWatch) && bool.TryParse(envWatch, out var watchFlag))
+{
+    apiOptions.Watch = watchFlag;
+}
+
+var envDebounce = Environment.GetEnvironmentVariable("LEXICON_WATCH_DEBOUNCE_MS");
+if (!string.IsNullOrWhiteSpace(envDebounce) && int.TryParse(envDebounce, out var debounceMs))
+{
+    apiOptions.WatchDebounceMs = Math.Clamp(debounceMs, 50, 10_000);
+}
+
+foreach (var arg in args)
+{
+    if (arg.Equals("--watch", StringComparison.OrdinalIgnoreCase))
+    {
+        apiOptions.Watch = true;
+    }
+    else if (arg.StartsWith("--watch=", StringComparison.OrdinalIgnoreCase) &&
+             bool.TryParse(arg["--watch=".Length..], out var cliWatch))
+    {
+        apiOptions.Watch = cliWatch;
+    }
+}
+
 var configuredRoot = string.IsNullOrWhiteSpace(apiOptions.RootPath)
     ? string.Empty
     : Path.GetFullPath(apiOptions.RootPath);
@@ -40,6 +65,9 @@ var configuredRoot = string.IsNullOrWhiteSpace(apiOptions.RootPath)
 var configuredIndexPath = string.IsNullOrWhiteSpace(apiOptions.IndexPath)
     ? string.Empty
     : Path.GetFullPath(apiOptions.IndexPath);
+
+apiOptions.RootPath = configuredRoot;
+apiOptions.IndexPath = configuredIndexPath;
 
 InvertedIndex initialIndex;
 if (!string.IsNullOrEmpty(configuredIndexPath) && File.Exists(configuredIndexPath))
@@ -62,6 +90,7 @@ else
 
 builder.Services.AddSingleton(apiOptions);
 builder.Services.AddSingleton(new SearchEngine(initialIndex));
+builder.Services.AddHostedService<IndexWatchService>();
 
 var app = builder.Build();
 
@@ -72,6 +101,8 @@ app.Use(async (context, next) =>
     context.Response.Headers["Referrer-Policy"] = "no-referrer";
     await next();
 });
+
+app.MapGet("/", () => Results.Content(PlaygroundHtml.Page, "text/html; charset=utf-8"));
 
 app.MapGet("/health", (SearchEngine engine) =>
 {

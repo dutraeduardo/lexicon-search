@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using Lexicon.Core.Analysis;
 using Lexicon.Core.Indexing;
+using Lexicon.Core.Query;
 using Lexicon.Core.Ranking;
 
 namespace Lexicon.Core.Search;
@@ -60,8 +62,8 @@ public sealed class SearchEngine : IDisposable
 
         var result = _index.ReadLocked(view =>
         {
-            var rawTokens = view.Analyzer.Analyze(query);
-            if (rawTokens.Count == 0 || view.Documents.Count == 0)
+            var parsed = QueryParser.Parse(query);
+            if (parsed.IsEmpty || view.Documents.Count == 0)
             {
                 return new SearchResult(query, 0, [], [], null, 0.0);
             }
@@ -71,13 +73,108 @@ public sealed class SearchEngine : IDisposable
             var avgHeading = (double)view.TotalHeadingLength / totalDocs;
             var avgBody = (double)view.TotalBodyLength / totalDocs;
 
-            var uniqueQueryTerms = new List<string>(rawTokens.Count);
-            var seenTerms = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var token in rawTokens)
+            // Build excluded document set from -term / -"phrase" clauses.
+            HashSet<int>? excludedDocs = null;
+            if (parsed.ExcludedTerms.Count > 0)
             {
-                if (seenTerms.Add(token.Term))
+                excludedDocs = new HashSet<int>();
+                foreach (var excludedRaw in parsed.ExcludedTerms)
                 {
-                    uniqueQueryTerms.Add(token.Term);
+                    var excludedSeq = ExtractSequentialTerms(view.Analyzer.Analyze(excludedRaw));
+                    if (excludedSeq.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (excludedSeq.Count == 1)
+                    {
+                        if (view.Postings.TryGetValue(excludedSeq[0], out var exPostings))
+                        {
+                            foreach (var entry in exPostings)
+                            {
+                                excludedDocs.Add(entry.DocId);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var exPhraseMatches = FindPhraseMatches(view.Postings, excludedSeq);
+                        foreach (var docId in exPhraseMatches.Keys)
+                        {
+                            excludedDocs.Add(docId);
+                        }
+                    }
+                }
+            }
+
+            // Evaluate exact phrases strictly using PostingEntry.Positions (no fuzzy expansion inside quotes).
+            var analyzedPhrases = new List<(List<string> Terms, Dictionary<int, int> Matches)>(parsed.Phrases.Count);
+            HashSet<int>? requiredDocs = null;
+            var hadAnyPhrase = parsed.Phrases.Count > 0;
+
+            foreach (var rawPhrase in parsed.Phrases)
+            {
+                var seqTerms = ExtractSequentialTerms(view.Analyzer.Analyze(rawPhrase));
+                if (seqTerms.Count == 0)
+                {
+                    return new SearchResult(query, 0, [], [], null, 0.0);
+                }
+
+                var matches = FindPhraseMatches(view.Postings, seqTerms);
+                if (matches.Count == 0)
+                {
+                    return new SearchResult(query, 0, [], [], null, 0.0);
+                }
+
+                // Filter matches against ext:, path:, and -term constraints.
+                var filteredDocIds = new HashSet<int>();
+                foreach (var docId in matches.Keys)
+                {
+                    if (excludedDocs is not null && excludedDocs.Contains(docId))
+                    {
+                        continue;
+                    }
+
+                    if (view.Documents.TryGetValue(docId, out var doc) &&
+                        MatchesFilters(doc, parsed.Extensions, parsed.PathFilters))
+                    {
+                        filteredDocIds.Add(docId);
+                    }
+                }
+
+                if (filteredDocIds.Count == 0)
+                {
+                    return new SearchResult(query, 0, [], [], null, 0.0);
+                }
+
+                if (requiredDocs is null)
+                {
+                    requiredDocs = filteredDocIds;
+                }
+                else
+                {
+                    requiredDocs.IntersectWith(filteredDocIds);
+                    if (requiredDocs.Count == 0)
+                    {
+                        return new SearchResult(query, 0, [], [], null, 0.0);
+                    }
+                }
+
+                analyzedPhrases.Add((seqTerms, matches));
+            }
+
+            // Extract loose positive terms (fuzzy expansion remains enabled only for these terms).
+            var looseTokens = parsed.Terms.Count > 0
+                ? view.Analyzer.Analyze(string.Join(' ', parsed.Terms))
+                : [];
+
+            var uniqueLooseTerms = new List<string>(looseTokens.Count);
+            var seenLooseTerms = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var token in looseTokens)
+            {
+                if (seenLooseTerms.Add(token.Term))
+                {
+                    uniqueLooseTerms.Add(token.Term);
                 }
             }
 
@@ -87,47 +184,173 @@ public sealed class SearchEngine : IDisposable
             var correctionMap = new Dictionary<string, string>(StringComparer.Ordinal);
             var highlightTerms = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var queryTerm in uniqueQueryTerms)
+            // Filter-only query (e.g. "ext:md path:docs" or "ext:cs -legacy").
+            if (!hadAnyPhrase && uniqueLooseTerms.Count == 0)
             {
-                if (view.Postings.TryGetValue(queryTerm, out var exactPostings))
+                if (!parsed.HasFilters)
                 {
-                    highlightTerms.Add(queryTerm);
-                    AccumulatePostings(
-                        exactPostings,
-                        queryTerm,
-                        penalty: 1.0,
-                        view.Documents,
-                        totalDocs,
-                        avgTitle,
-                        avgHeading,
-                        avgBody,
-                        scores,
-                        matchedPerDoc);
+                    return new SearchResult(query, 0, [], [], null, 0.0);
                 }
-                else if (opts.Fuzzy)
+
+                foreach (var (docId, doc) in view.Documents)
                 {
-                    var fuzzyMatches = view.FuzzyMatcher.FindMatches(queryTerm, opts.MaxFuzzyExpansions);
-                    if (fuzzyMatches.Count > 0)
+                    if (excludedDocs is not null && excludedDocs.Contains(docId))
                     {
-                        correctionMap[queryTerm] = fuzzyMatches[0].Term;
-                        foreach (var fm in fuzzyMatches)
+                        continue;
+                    }
+
+                    if (MatchesFilters(doc, parsed.Extensions, parsed.PathFilters))
+                    {
+                        scores[docId] = 1.0;
+                        matchedPerDoc[docId] = new HashSet<string>(StringComparer.Ordinal);
+                    }
+                }
+            }
+            else
+            {
+                // Score exact phrase terms (no fuzzy) and apply BM25F phrase relevance bonus.
+                var scoredPhraseTerms = new HashSet<string>(StringComparer.Ordinal);
+                var phraseBoostFactor = Math.Max(0.0, opts.PhraseBoost - 1.0);
+
+                foreach (var (seqTerms, matches) in analyzedPhrases)
+                {
+                    var uniqueInPhrase = new List<string>(seqTerms.Count);
+                    var seenInPhrase = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (var term in seqTerms)
+                    {
+                        if (seenInPhrase.Add(term))
                         {
-                            corrections.Add(new FuzzyCorrection(queryTerm, fm.Term, fm.Distance));
-                            if (view.Postings.TryGetValue(fm.Term, out var fuzzyPostings))
+                            uniqueInPhrase.Add(term);
+                            highlightTerms.Add(term);
+                        }
+                    }
+
+                    foreach (var term in uniqueInPhrase)
+                    {
+                        if (scoredPhraseTerms.Add(term) && view.Postings.TryGetValue(term, out var phrasePostings))
+                        {
+                            AccumulatePostings(
+                                phrasePostings,
+                                term,
+                                penalty: 1.0,
+                                view.Documents,
+                                totalDocs,
+                                avgTitle,
+                                avgHeading,
+                                avgBody,
+                                requiredDocs,
+                                excludedDocs,
+                                parsed.Extensions,
+                                parsed.PathFilters,
+                                scores,
+                                matchedPerDoc);
+                        }
+                    }
+
+                    // Apply bonus only for multi-term exact adjacent phrases.
+                    if (seqTerms.Count >= 2 && phraseBoostFactor > 0.0 && requiredDocs is not null)
+                    {
+                        foreach (var term in uniqueInPhrase)
+                        {
+                            if (!view.Postings.TryGetValue(term, out var termPostings))
                             {
-                                highlightTerms.Add(fm.Term);
-                                var penalty = _scorer.GetFuzzyPenalty(fm.Distance);
-                                AccumulatePostings(
-                                    fuzzyPostings,
-                                    fm.Term,
-                                    penalty,
-                                    view.Documents,
+                                continue;
+                            }
+
+                            var df = termPostings.Count;
+                            foreach (var entry in termPostings)
+                            {
+                                if (!requiredDocs.Contains(entry.DocId) || !matches.TryGetValue(entry.DocId, out var occCount))
+                                {
+                                    continue;
+                                }
+
+                                if (!view.Documents.TryGetValue(entry.DocId, out var doc))
+                                {
+                                    continue;
+                                }
+
+                                var baseContribution = _scorer.ScoreTerm(
+                                    df,
                                     totalDocs,
+                                    entry.TitleTf,
+                                    entry.HeadingTf,
+                                    entry.BodyTf,
+                                    doc.TitleLength,
+                                    doc.HeadingLength,
+                                    doc.BodyLength,
                                     avgTitle,
                                     avgHeading,
-                                    avgBody,
-                                    scores,
-                                    matchedPerDoc);
+                                    avgBody);
+
+                                if (baseContribution > 0.0)
+                                {
+                                    var bonusScale = phraseBoostFactor * (1.0 + 0.15 * Math.Min(occCount - 1, 4));
+                                    scores[entry.DocId] = scores.TryGetValue(entry.DocId, out var cur)
+                                        ? cur + (baseContribution * bonusScale)
+                                        : baseContribution * bonusScale;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Score loose terms outside quotes (exact match or fuzzy expansion).
+                foreach (var queryTerm in uniqueLooseTerms)
+                {
+                    if (scoredPhraseTerms.Contains(queryTerm))
+                    {
+                        continue;
+                    }
+
+                    if (view.Postings.TryGetValue(queryTerm, out var exactPostings))
+                    {
+                        highlightTerms.Add(queryTerm);
+                        AccumulatePostings(
+                            exactPostings,
+                            queryTerm,
+                            penalty: 1.0,
+                            view.Documents,
+                            totalDocs,
+                            avgTitle,
+                            avgHeading,
+                            avgBody,
+                            requiredDocs,
+                            excludedDocs,
+                            parsed.Extensions,
+                            parsed.PathFilters,
+                            scores,
+                            matchedPerDoc);
+                    }
+                    else if (opts.Fuzzy)
+                    {
+                        var fuzzyMatches = view.FuzzyMatcher.FindMatches(queryTerm, opts.MaxFuzzyExpansions);
+                        if (fuzzyMatches.Count > 0)
+                        {
+                            correctionMap[queryTerm] = fuzzyMatches[0].Term;
+                            foreach (var fm in fuzzyMatches)
+                            {
+                                corrections.Add(new FuzzyCorrection(queryTerm, fm.Term, fm.Distance));
+                                if (view.Postings.TryGetValue(fm.Term, out var fuzzyPostings))
+                                {
+                                    highlightTerms.Add(fm.Term);
+                                    var penalty = _scorer.GetFuzzyPenalty(fm.Distance);
+                                    AccumulatePostings(
+                                        fuzzyPostings,
+                                        fm.Term,
+                                        penalty,
+                                        view.Documents,
+                                        totalDocs,
+                                        avgTitle,
+                                        avgHeading,
+                                        avgBody,
+                                        requiredDocs,
+                                        excludedDocs,
+                                        parsed.Extensions,
+                                        parsed.PathFilters,
+                                        scores,
+                                        matchedPerDoc);
+                                }
                             }
                         }
                     }
@@ -136,7 +359,7 @@ public sealed class SearchEngine : IDisposable
 
             if (scores.Count == 0)
             {
-                return new SearchResult(query, 0, [], corrections, BuildDidYouMean(uniqueQueryTerms, correctionMap), 0.0);
+                return new SearchResult(query, 0, [], corrections, BuildDidYouMean(uniqueLooseTerms, correctionMap), 0.0);
             }
 
             var ranked = new List<(int DocId, double Score, string Title, string Path)>(scores.Count);
@@ -186,7 +409,7 @@ public sealed class SearchEngine : IDisposable
                 ranked.Count,
                 hits,
                 corrections,
-                BuildDidYouMean(uniqueQueryTerms, correctionMap),
+                BuildDidYouMean(uniqueLooseTerms, correctionMap),
                 0.0);
         });
 
@@ -247,13 +470,32 @@ public sealed class SearchEngine : IDisposable
         double avgTitle,
         double avgHeading,
         double avgBody,
+        HashSet<int>? requiredDocs,
+        HashSet<int>? excludedDocs,
+        IReadOnlyList<string> extensions,
+        IReadOnlyList<string> pathFilters,
         Dictionary<int, double> scores,
         Dictionary<int, HashSet<string>> matchedPerDoc)
     {
         var df = postings.Count;
         foreach (var entry in postings)
         {
+            if (requiredDocs is not null && !requiredDocs.Contains(entry.DocId))
+            {
+                continue;
+            }
+
+            if (excludedDocs is not null && excludedDocs.Contains(entry.DocId))
+            {
+                continue;
+            }
+
             if (!documents.TryGetValue(entry.DocId, out var doc))
+            {
+                continue;
+            }
+
+            if (!MatchesFilters(doc, extensions, pathFilters))
             {
                 continue;
             }
@@ -288,6 +530,202 @@ public sealed class SearchEngine : IDisposable
 
             matched.Add(matchedTerm);
         }
+    }
+
+    private static List<string> ExtractSequentialTerms(List<Token> tokens)
+    {
+        var result = new List<string>(tokens.Count);
+        var seenPositions = new HashSet<int>();
+        foreach (var token in tokens)
+        {
+            // Skip duplicate positions (e.g. joined camelCase/snake_case forms emitted at startPosition).
+            if (seenPositions.Add(token.Position))
+            {
+                result.Add(token.Term);
+            }
+        }
+
+        return result;
+    }
+
+    private static Dictionary<int, int> FindPhraseMatches(
+        Dictionary<string, List<PostingEntry>> postings,
+        List<string> seqTerms)
+    {
+        var matches = new Dictionary<int, int>();
+        if (seqTerms.Count == 0)
+        {
+            return matches;
+        }
+
+        var termLists = new List<PostingEntry>[seqTerms.Count];
+        for (var i = 0; i < seqTerms.Count; i++)
+        {
+            if (!postings.TryGetValue(seqTerms[i], out var list) || list.Count == 0)
+            {
+                return matches;
+            }
+
+            termLists[i] = list;
+        }
+
+        if (seqTerms.Count == 1)
+        {
+            foreach (var entry in termLists[0])
+            {
+                var count = entry.TitleTf + entry.HeadingTf + entry.BodyTf;
+                matches[entry.DocId] = Math.Max(1, count);
+            }
+
+            return matches;
+        }
+
+        // Multi-pointer intersection over sorted PostingEntry lists by DocId.
+        var cursors = new int[termLists.Length];
+        var positionsBuffer = new int[termLists.Length][];
+
+        while (cursors[0] < termLists[0].Count)
+        {
+            var candidateDocId = termLists[0][cursors[0]].DocId;
+            var allAligned = true;
+
+            for (var i = 1; i < termLists.Length; i++)
+            {
+                var list = termLists[i];
+                var idx = cursors[i];
+                while (idx < list.Count && list[idx].DocId < candidateDocId)
+                {
+                    idx++;
+                }
+
+                cursors[i] = idx;
+                if (idx >= list.Count)
+                {
+                    return matches;
+                }
+
+                if (list[idx].DocId > candidateDocId)
+                {
+                    // Advance cursor 0 to at least list[idx].DocId on next iteration.
+                    var targetDocId = list[idx].DocId;
+                    while (cursors[0] < termLists[0].Count && termLists[0][cursors[0]].DocId < targetDocId)
+                    {
+                        cursors[0]++;
+                    }
+
+                    allAligned = false;
+                    break;
+                }
+            }
+
+            if (!allAligned)
+            {
+                continue;
+            }
+
+            for (var i = 0; i < termLists.Length; i++)
+            {
+                positionsBuffer[i] = termLists[i][cursors[i]].Positions;
+            }
+
+            var occ = CountAdjacentOccurrences(positionsBuffer);
+            if (occ > 0)
+            {
+                matches[candidateDocId] = occ;
+            }
+
+            cursors[0]++;
+        }
+
+        return matches;
+    }
+
+    private static int CountAdjacentOccurrences(int[][] termPositions)
+    {
+        var first = termPositions[0];
+        if (first.Length == 0)
+        {
+            return 0;
+        }
+
+        var posCursors = new int[termPositions.Length];
+        var count = 0;
+
+        for (var p0 = 0; p0 < first.Length; p0++)
+        {
+            var startPos = first[p0];
+            var matched = true;
+
+            for (var k = 1; k < termPositions.Length; k++)
+            {
+                var arr = termPositions[k];
+                var target = startPos + k;
+                var idx = posCursors[k];
+
+                while (idx < arr.Length && arr[idx] < target)
+                {
+                    idx++;
+                }
+
+                posCursors[k] = idx;
+                if (idx >= arr.Length || arr[idx] != target)
+                {
+                    matched = false;
+                    if (idx >= arr.Length)
+                    {
+                        return count;
+                    }
+
+                    break;
+                }
+            }
+
+            if (matched)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static bool MatchesFilters(
+        DocumentRecord doc,
+        IReadOnlyList<string> extensions,
+        IReadOnlyList<string> pathFilters)
+    {
+        if (extensions.Count > 0)
+        {
+            var docExt = Path.GetExtension(doc.RelativePath);
+            var extMatched = false;
+            for (var i = 0; i < extensions.Count; i++)
+            {
+                if (docExt.Equals(extensions[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    extMatched = true;
+                    break;
+                }
+            }
+
+            if (!extMatched)
+            {
+                return false;
+            }
+        }
+
+        if (pathFilters.Count > 0)
+        {
+            var path = doc.RelativePath;
+            for (var i = 0; i < pathFilters.Count; i++)
+            {
+                if (!path.Contains(pathFilters[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static string? BuildDidYouMean(List<string> originalTerms, Dictionary<string, string> replacements)
