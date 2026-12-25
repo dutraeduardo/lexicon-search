@@ -2,6 +2,25 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Clean Architecture & CQRS (`Lexicon.Application`, `Lexicon.Infrastructure`):**
+  - Split solution into strict inward-pointing layers while keeping `Lexicon.Core` **zero-dependency** (`<PackageReference>` count = 0, `GenerateDocumentationFile=true`, `TreatWarningsAsErrors=true`).
+  - Added `Lexicon.Application` with **MediatR 12.4.1** and **FluentValidation 11.11.0**, implementing `LoggingBehavior` and `ValidationBehavior` pipeline behaviors, ports (`ISearchIndexPort`, `IDocumentPreviewPort`, `IWatchedFoldersStore`, `IReindexCoordinator`), and typed domain/security exceptions (`LexiconSecurityException`, `LexiconNotFoundException`).
+  - Implemented CQRS commands (`IndexDocumentCommand`, `DeleteDocumentCommand`, `ReindexDirectoryCommand`, `UpdateWatchedFoldersCommand`) and queries (`SearchDocumentsQuery`, `AutocompleteQuery`, `GetDocumentPreviewQuery`, `GetIndexStatsQuery`).
+  - Added `Lexicon.Infrastructure` housing `LexiconIndexStore`, `SafeFileReader` (root containment, symlink/binary guards, multi-root prefix support), `IndexWatchService`, `ReindexCoordinator`, and `LexiconApiOptions`.
+- **Native Rust Desktop Client (`desktop/` -> `lexicon-desktop`):**
+  - Built 100% native Rust desktop app using **`eframe`/`egui` 0.31** (`glow`, `wayland`, `x11`), zero WebView, zero Electron/Tauri, and **`#![forbid(unsafe_code)]`** in both `lib.rs` and `main.rs`.
+  - Asynchronous non-blocking HTTP client (`ureq`), debounced as-you-type search (`Exact`, `Fuzzy`, `Prefix/Trie`), real-time Trie suggestion chips, highlighted BM25F snippets, document preview panel with copy-path & open-directory (`xdg-open`/`open`/`explorer`), watched-folders editor, rolling p50 latency tracker, persistent local config (`~/.config/lexicon-desktop/config.json`), and keyboard navigation (`Ctrl+K`, `/`, `Up`/`Down`, `Enter`, `Esc`).
+- **API v1.0.0 Endpoints & Rate Limiting (`Lexicon.Api`):**
+  - Migrated all Minimal API handlers to dispatch via `ISender` (MediatR) with global exception-to-HTTP mapping (`400` validation, `403` security/traversal, `404` missing, `429` rate limit).
+  - Added `mode=exact|fuzzy|prefix` query parameter on `GET /api/v1/search`, `POST /api/v1/documents`, `DELETE /api/v1/documents`, `GET /api/v1/documents/preview`, `GET /api/v1/folders`, and `PUT /api/v1/folders` (rejecting relative paths, control chars, and system roots like `/etc`).
+  - Added per-IP fixed-window rate limiting (`LEXICON_RATE_LIMIT_PER_MIN`) and updated `OpenApiSpec` (`1.0.0`) and `Dockerfile` (all 4 backend projects).
+- **Tests & CI:**
+  - Added `ArchitectureAndCqrsTests` enforcing assembly dependency boundaries, full CQRS command/query pipeline execution, validation, and path-traversal/symlink rejection (**56/56** xUnit tests PASS, plus Rust unit tests in `desktop/`).
+  - Updated `.github/workflows/ci.yml` with a `desktop-rust` job running `cargo test` and `cargo build --release`.
+
 ## [0.2.2] - 2026-12-25
 
 ### Fixed & Polished

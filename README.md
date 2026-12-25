@@ -1,36 +1,29 @@
 # lexicon-search
 
-A high-performance, zero-dependency local full-text search engine written in pure **C# .NET 9**. Implements an inverted index, **Okapi BM25F** ranked retrieval, **Prefix Trie** autocomplete, **Damerau-Levenshtein** fuzzy query expansion, atomic versioned binary persistence, incremental indexing, a CLI (`lexicon`), and a hardened ASP.NET Core Minimal API.
+A high-performance, local full-text search engine built in **C# .NET 9** (Clean Architecture + CQRS + MediatR) with a **100% native Rust desktop client** (`eframe`/`egui`, zero WebView, `#![forbid(unsafe_code)]`). Implements an inverted index, **Okapi BM25F** ranked retrieval, **Prefix Trie** autocomplete, **Damerau-Levenshtein** fuzzy query expansion, atomic versioned binary persistence, incremental indexing, a CLI (`lexicon`), and a hardened ASP.NET Core Minimal API.
 
-No Lucene.NET. No Elasticsearch. No NLP packages. Every core data structure and ranking algorithm is built from scratch in `Lexicon.Core`.
+No Lucene.NET. No Elasticsearch. No NLP packages. Every core data structure and ranking algorithm is built from scratch in `Lexicon.Core` with **zero external NuGet dependencies**.
 
 ## Architecture
 
 ```text
-                       +-----------------------------+
-  CLI (lexicon) -----> |                             |
-                       |        SearchEngine         |
-  REST API (v1) -----> |  (Query / Suggest / Stats)  |
-                       +--------------+--------------+
-                                      |
-                           ReaderWriterLockSlim
-                       +--------------+--------------+
-                       |        InvertedIndex        |
-                       |  - Postings Lists (TF, Pos) |
-                       |  - PrefixTrie (top-K cache) |
-                       |  - Trigram + DL Matcher     |
-                       |  - Document Metadata Store  |
-                       +-------+-------------+-------+
-                               |             |
-                +--------------+             +---------------+
-                v                                            v
-     +--------------------+                       +--------------------+
-     |    TextAnalyzer    |                       |  IndexSerializer   |
-     | - Unicode FormD    |                       | - Magic: LEXI v1   |
-     | - Code splitters   |                       | - Delta 7-bit ints |
-     | - EN/PT stopwords  |                       | - FNV-1a checksum  |
-     | - Light stemmer    |                       | - Atomic .tmp move |
-     +--------------------+                       +--------------------+
+  lexicon-desktop (Rust egui/eframe) --+
+  CLI (lexicon) -----------------------+--> Lexicon.Api (Minimal API, Rate Limiter, CSP)
+                                       |         |  ISender (MediatR)
+                                       |         v
+                                       |    Lexicon.Application (CQRS, FluentValidation)
+                                       |         |  Ports & Adapters
+                                       |         v
+                                       |    Lexicon.Infrastructure (Store, SafeFileReader, Watcher)
+                                       |         |
+                                       v         v
+                                    Lexicon.Core (ZERO NuGet deps)
+                                    - SearchEngine / QueryParser
+                                    - InvertedIndex (ReaderWriterLockSlim)
+                                    - Okapi BM25F & SnippetGenerator
+                                    - PrefixTrie (top-16 cache)
+                                    - Trigram + Damerau-Levenshtein
+                                    - IndexSerializer (LEXI v1, FNV-1a)
 ```
 
 ## Core Engineering Highlights
@@ -41,7 +34,9 @@ No Lucene.NET. No Elasticsearch. No NLP packages. Every core data structure and 
 - **Contextual Snippet Generation (`Ranking/SnippetGenerator.cs`):** Sliding-window extractor picks the densest cluster of matching query terms, snaps to word boundaries, merges adjacent sub-token spans, and highlights matches (`**BM25**F`).
 - **Prefix Trie Autocomplete (`Autocomplete/PrefixTrie.cs`):** Real prefix trie maintaining bounded per-node top-16 suggestion caches so `Suggest(prefix, limit)` runs in $O(L + k)$ without scanning large subtrees.
 - **Damerau-Levenshtein Fuzzy Search (`Fuzzy/LevenshteinMatcher.cs`):** Optimal string alignment distance (substitution, insertion, deletion, adjacent transposition) with `stackalloc`/`ArrayPool` DP buffers, length-bucket and padded-trigram pruning, edit-distance penalties (`d=1: 0.72`, `d=2: 0.45`), and `did_you_mean` / `corrections` metadata.
-- **Atomic Binary Storage & Real-Time Watcher (`Storage/`, `Lexicon.Api/IndexWatchService.cs`):** Versioned `.lex` format (`LEXI` header, `FormatVersion = 1`, delta-encoded 7-bit varints, FNV-1a 64-bit integrity checksum, `IXEL` footer) written atomically (`*.tmp` + flush to disk + `File.Move`). Incremental scanner skips unchanged files via `(FileSizeBytes, LastWriteUtcTicks)` and FNV-1a content hash, and the API optionally watches `LEXICON_ROOT_PATH` via `FileSystemWatcher` with a `500 ms` debounce.
+- **Atomic Binary Storage & Real-Time Watcher (`Storage/`, `Lexicon.Infrastructure/`):** Versioned `.lex` format (`LEXI` header, `FormatVersion = 1`, delta-encoded 7-bit varints, FNV-1a 64-bit integrity checksum, `IXEL` footer) written atomically (`*.tmp` + flush to disk + `File.Move`). Incremental scanner skips unchanged files via `(FileSizeBytes, LastWriteUtcTicks)` and FNV-1a content hash, and the API optionally watches configured folders via `FileSystemWatcher` with a `500 ms` debounce.
+- **Clean Architecture & CQRS (`Lexicon.Application/`, `Lexicon.Infrastructure/`, `Lexicon.Api/`):** Strict inward-pointing layers with **MediatR** + **FluentValidation** (`LoggingBehavior` → `ValidationBehavior` → handler), typed domain/security exceptions (`400`/`403`/`404`), and per-IP fixed-window rate limiting (`429`).
+- **Native Rust Desktop Client (`desktop/` -> `lexicon-desktop`):** 100% Rust GUI built with **`eframe`/`egui` 0.31** (`glow`, `wayland`, `x11`), zero WebView, `#![forbid(unsafe_code)]`, debounced as-you-type search (`Exact`/`Fuzzy`/`Prefix`), Trie suggestion chips, document preview with copy-path & open-directory, watched-folders editor, rolling p50 latency tracker, and keyboard navigation (`Ctrl+K`, `/`, `Up`/`Down`, `Enter`, `Esc`).
 
 ## Measured Benchmarks (`v0.2.1`)
 
@@ -100,24 +95,39 @@ lexicon stats --index notes.lex --json
 lexicon bench --docs 2500 --queries 500
 ```
 
-### REST API, Live Watcher & Web Playground
+### REST API (`v1.0.0`), Live Watcher & Web Playground
 
 ```bash
 # Serve read/search/reindex endpoints strictly jailed to LEXICON_ROOT_PATH
-# Open http://127.0.0.1:5080/ for the self-contained HTML Search Playground
-LEXICON_ROOT_PATH=/path/to/docs LEXICON_WATCH=true ASPNETCORE_URLS=http://127.0.0.1:5080 \
+# Open http://127.0.0.1:5000/ for the self-contained HTML Search Playground
+LEXICON_ROOT_PATH=/path/to/docs LEXICON_WATCH=true ASPNETCORE_URLS=http://127.0.0.1:5000 \
   dotnet run --project src/Lexicon.Api -c Release
 ```
 
-Endpoints (`schema_version: 1`, hardened with strict SHA-256 `Content-Security-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`, COOP/CORP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/api/*`):
+Endpoints (`schema_version: 1`, hardened with strict SHA-256 `Content-Security-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`, COOP/CORP, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/*`, and fixed-window rate limiting via `LEXICON_RATE_LIMIT_PER_MIN`):
 
 - `GET /` (zero-dependency HTML Search Playground with live Trie autocomplete & chips)
 - `GET /health`
 - `GET /openapi.json`
-- `GET /api/v1/search?q="inverted+index"+ext:md&limit=10&fuzzy=true`
+- `GET /api/v1/search?q="inverted+index"+ext:md&limit=10&mode=fuzzy` (`exact`, `fuzzy`, `prefix`; legacy `fuzzy=true|false` supported)
 - `GET /api/v1/suggest?prefix=inv&limit=8`
 - `GET /api/v1/stats`
-- `POST /api/v1/index` (reindexes **only** the server-configured `RootPath`; never accepts client paths)
+- `POST /api/v1/index` (reindexes **only** server-configured `RootPath` / watched folders)
+- `POST /api/v1/documents` & `DELETE /api/v1/documents?path=...` (single-document incremental update, root-jailed)
+- `GET /api/v1/documents/preview?path=...&max_bytes=65536` (safe text preview, blocks traversal/symlinks/binaries)
+- `GET /api/v1/folders` & `PUT /api/v1/folders` (manage watched folders, rejects relative paths and system roots like `/etc`)
+
+### Native Rust Desktop Client (`lexicon-desktop`)
+
+```bash
+# Build & test (100% Rust, eframe/egui, no WebView, #![forbid(unsafe_code)])
+cd desktop
+cargo test
+cargo build --release
+
+# Run (defaults to http://127.0.0.1:5000, configurable in the sidebar)
+./target/release/lexicon-desktop
+```
 
 ### Docker
 
@@ -131,13 +141,16 @@ docker run --rm -p 8080:8080 -v /path/to/docs:/data:ro -e LEXICON_ROOT_PATH=/dat
 ```text
 lexicon-search/
 ├── src/
-│   ├── Lexicon.Core/    # Pure C# .NET 9 library (zero external NuGet packages)
-│   ├── Lexicon.Cli/     # Dependency-free CLI + reproducible benchmark runner
-│   └── Lexicon.Api/     # ASP.NET Core Minimal API, FileSystemWatcher & GET / Playground
+│   ├── Lexicon.Core/           # Pure C# .NET 9 library (zero external NuGet packages)
+│   ├── Lexicon.Application/    # Clean Architecture CQRS (MediatR, FluentValidation, Ports)
+│   ├── Lexicon.Infrastructure/ # Index store, SafeFileReader, IndexWatchService, ReindexCoordinator
+│   ├── Lexicon.Api/            # ASP.NET Core Minimal API, rate limiter, OpenAPI & GET / Playground
+│   └── Lexicon.Cli/            # Dependency-free CLI + reproducible benchmark runner
+├── desktop/                    # 100% Rust native client (lexicon-desktop, eframe/egui, no WebView)
 ├── tests/
-│   └── Lexicon.Tests/   # 53 xUnit unit, concurrency, security, watcher, serialization & HTTP tests
-├── specs/               # SDD specifications (AC-01..AC-22)
-├── harness/             # Spec-to-test traceability matrix
-├── docs/                # Architecture, benchmarks & PT-BR guide
-└── scripts/             # Local installer, uninstaller & deterministic harness check
+│   └── Lexicon.Tests/          # 56 xUnit unit, CQRS, architecture, concurrency, security & HTTP tests
+├── specs/                      # SDD specifications (AC-01..AC-22)
+├── harness/                    # Spec-to-test traceability matrix
+├── docs/                       # Architecture, benchmarks & PT-BR guide
+└── scripts/                    # Local installer, uninstaller & deterministic harness check
 ```

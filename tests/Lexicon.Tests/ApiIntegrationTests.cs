@@ -80,7 +80,7 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
-        Assert.Equal("0.2.2", openApiJson.GetProperty("info").GetProperty("version").GetString());
+        Assert.Equal("1.0.0", openApiJson.GetProperty("info").GetProperty("version").GetString());
 
         var playground = await _client.GetAsync("/");
         Assert.Equal(HttpStatusCode.OK, playground.StatusCode);
@@ -96,6 +96,55 @@ public sealed class ApiIntegrationTests : IDisposable
         var phraseJson = await phrase.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(1, phraseJson.GetProperty("total_hits").GetInt32());
         Assert.Equal("ranking.md", phraseJson.GetProperty("hits")[0].GetProperty("path").GetString());
+
+        // Mode support: exact vs fuzzy vs prefix
+        var exactMiss = await _client.GetAsync("/api/v1/search?q=levenshtin&mode=exact");
+        Assert.Equal(HttpStatusCode.OK, exactMiss.StatusCode);
+        var exactJson = await exactMiss.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("exact", exactJson.GetProperty("mode").GetString());
+        Assert.Equal(0, exactJson.GetProperty("total_hits").GetInt32());
+
+        var prefixHit = await _client.GetAsync("/api/v1/search?q=pre&mode=prefix");
+        Assert.Equal(HttpStatusCode.OK, prefixHit.StatusCode);
+        var prefixJson = await prefixHit.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("prefix", prefixJson.GetProperty("mode").GetString());
+        Assert.True(prefixJson.GetProperty("total_hits").GetInt32() >= 1);
+
+        // Preview endpoint & anti-path-traversal protection
+        var preview = await _client.GetAsync("/api/v1/documents/preview?path=ranking.md");
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        var previewJson = await preview.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Contains("Okapi BM25F Ranking", previewJson.GetProperty("content").GetString());
+
+        var traversal = await _client.GetAsync("/api/v1/documents/preview?path=../../etc/passwd");
+        Assert.Equal(HttpStatusCode.Forbidden, traversal.StatusCode);
+
+        var missing = await _client.GetAsync("/api/v1/documents/preview?path=does-not-exist.md");
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+
+        // Single document upsert + delete via MediatR CQRS endpoints
+        var extraPath = Path.Combine(_tempRoot, "dynamic.md");
+        await File.WriteAllTextAsync(extraPath, "# Dynamic\nUniqueDynamicCqrsToken");
+        var upsert = await _client.PostAsJsonAsync("/api/v1/documents", new { path = "dynamic.md" });
+        Assert.Equal(HttpStatusCode.OK, upsert.StatusCode);
+        var upsertJson = await upsert.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(upsertJson.GetProperty("added").GetBoolean());
+
+        var searchDynamic = await _client.GetAsync("/api/v1/search?q=UniqueDynamicCqrsToken");
+        Assert.Equal(1, (await searchDynamic.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("total_hits").GetInt32());
+
+        var delete = await _client.DeleteAsync("/api/v1/documents?path=dynamic.md");
+        Assert.Equal(HttpStatusCode.OK, delete.StatusCode);
+        Assert.True((await delete.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("deleted").GetBoolean());
+
+        // Watched folders GET + PUT
+        var foldersGet = await _client.GetAsync("/api/v1/folders");
+        Assert.Equal(HttpStatusCode.OK, foldersGet.StatusCode);
+        var badFolders = await _client.PutAsJsonAsync("/api/v1/folders", new { folders = new[] { "/etc" } });
+        Assert.Equal(HttpStatusCode.BadRequest, badFolders.StatusCode);
+
+        var goodFolders = await _client.PutAsJsonAsync("/api/v1/folders", new { folders = new[] { _tempRoot } });
+        Assert.Equal(HttpStatusCode.OK, goodFolders.StatusCode);
     }
 
     [Theory]

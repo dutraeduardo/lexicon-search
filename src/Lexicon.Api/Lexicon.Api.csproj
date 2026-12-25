@@ -8,6 +8,7 @@
     <AssemblyName>Lexicon.Api</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Lexicon.Core\Lexicon.Core.csproj" />
+    <ProjectReference Include="..\Lexicon.Application\Lexicon.Application.csproj" />
+    <ProjectReference Include="..\Lexicon.Infrastructure\Lexicon.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

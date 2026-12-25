@@ -1,6 +1,8 @@
-using Lexicon.Api;
 using Lexicon.Core.Search;
 using Lexicon.Core.Storage;
+using Lexicon.Infrastructure.Concurrency;
+using Lexicon.Infrastructure.Options;
+using Lexicon.Infrastructure.Watching;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 

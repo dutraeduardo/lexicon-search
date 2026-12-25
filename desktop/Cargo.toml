@@ -1,0 +1,28 @@
+[package]
+name = "lexicon-desktop"
+version = "1.0.0"
+edition = "2021"
+description = "Native 100% Rust desktop client (eframe/egui) for lexicon-search"
+license = "MIT"
+
+[[bin]]
+name = "lexicon-desktop"
+path = "src/main.rs"
+
+[lib]
+name = "lexicon_desktop"
+path = "src/lib.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "3.5", default-features = false, features = ["json"] }
+arboard = "3.7"
+dirs = "7.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,9 +1,22 @@
-using System.Diagnostics;
 using System.Text.Json;
+using System.Threading.RateLimiting;
+using FluentValidation;
 using Lexicon.Api;
-using Lexicon.Core.Indexing;
-using Lexicon.Core.Search;
-using Lexicon.Core.Storage;
+using Lexicon.Application;
+using Lexicon.Application.Commands.DeleteDocument;
+using Lexicon.Application.Commands.IndexDocument;
+using Lexicon.Application.Commands.ReindexDirectory;
+using Lexicon.Application.Commands.UpdateWatchedFolders;
+using Lexicon.Application.Common.Exceptions;
+using Lexicon.Application.Common.Models;
+using Lexicon.Application.Queries.Autocomplete;
+using Lexicon.Application.Queries.GetDocumentPreview;
+using Lexicon.Application.Queries.GetIndexStats;
+using Lexicon.Application.Queries.SearchDocuments;
+using Lexicon.Infrastructure;
+using Lexicon.Infrastructure.Options;
+using MediatR;
+using Microsoft.AspNetCore.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -45,6 +58,12 @@ if (!string.IsNullOrWhiteSpace(envDebounce) && int.TryParse(envDebounce, out var
     apiOptions.WatchDebounceMs = Math.Clamp(debounceMs, 50, 10_000);
 }
 
+var envRateLimit = Environment.GetEnvironmentVariable("LEXICON_RATE_LIMIT_PER_MIN");
+if (!string.IsNullOrWhiteSpace(envRateLimit) && int.TryParse(envRateLimit, out var rateLimitPerMin))
+{
+    apiOptions.RateLimitPerMinute = Math.Clamp(rateLimitPerMin, 30, 10_000);
+}
+
 foreach (var arg in args)
 {
     if (arg.Equals("--watch", StringComparison.OrdinalIgnoreCase))
@@ -58,40 +77,40 @@ foreach (var arg in args)
     }
 }
 
-var configuredRoot = string.IsNullOrWhiteSpace(apiOptions.RootPath)
+// Keep RootPath normalized before wiring Clean Architecture layers.
+apiOptions.RootPath = string.IsNullOrWhiteSpace(apiOptions.RootPath)
     ? string.Empty
     : Path.GetFullPath(apiOptions.RootPath);
 
-var configuredIndexPath = string.IsNullOrWhiteSpace(apiOptions.IndexPath)
-    ? string.Empty
-    : Path.GetFullPath(apiOptions.IndexPath);
+var permitLimit = Math.Clamp(apiOptions.RateLimitPerMinute, 30, 10_000);
 
-apiOptions.RootPath = configuredRoot;
-apiOptions.IndexPath = configuredIndexPath;
+builder.Services.AddLexiconApplication();
+builder.Services.AddLexiconInfrastructure(apiOptions);
 
-InvertedIndex initialIndex;
-if (!string.IsNullOrEmpty(configuredIndexPath) && File.Exists(configuredIndexPath))
+builder.Services.AddRateLimiter(options =>
 {
-    initialIndex = IndexSerializer.Load(configuredIndexPath);
-}
-else
-{
-    initialIndex = new InvertedIndex();
-    if (!string.IsNullOrEmpty(configuredRoot) && Directory.Exists(configuredRoot))
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
     {
-        var extFilter = apiOptions.Extensions.Length > 0 ? apiOptions.Extensions : null;
-        IncrementalIndexer.IndexDirectory(initialIndex, configuredRoot, extFilter);
-        if (!string.IsNullOrEmpty(configuredIndexPath))
+        context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+        await context.HttpContext.Response.WriteAsJsonAsync(new
         {
-            IndexSerializer.Save(initialIndex, configuredIndexPath);
-        }
-    }
-}
+            schema_version = 1,
+            error = "Rate limit exceeded. Please retry shortly."
+        }, cancellationToken);
+    };
 
-builder.Services.AddSingleton(apiOptions);
-builder.Services.AddSingleton(new SearchEngine(initialIndex));
-builder.Services.AddSingleton<ReindexCoordinator>();
-builder.Services.AddHostedService<IndexWatchService>();
+    options.AddPolicy("api", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: httpContext.Connection.RemoteIpAddress?.ToString() ?? "local",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = permitLimit,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            }));
+});
 
 var app = builder.Build();
 
@@ -114,15 +133,73 @@ app.Use(async (context, next) =>
     await next();
 });
 
+// Global exception handling middleware translating CQRS/domain exceptions cleanly.
+app.Use(async (context, next) =>
+{
+    try
+    {
+        await next();
+    }
+    catch (ValidationException ex)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            schema_version = 1,
+            error = ex.Errors.FirstOrDefault()?.ErrorMessage ?? "Validation failed.",
+            details = ex.Errors.Select(e => new { field = e.PropertyName, message = e.ErrorMessage })
+        });
+    }
+    catch (LexiconSecurityException ex)
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            schema_version = 1,
+            error = ex.Message
+        });
+    }
+    catch (LexiconNotFoundException ex)
+    {
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            schema_version = 1,
+            error = ex.Message
+        });
+    }
+    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+    {
+        context.Response.StatusCode = 499;
+    }
+    catch (Exception ex)
+    {
+        var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
+        logger.LogError(ex, "Unhandled exception while processing {Method} {Path}", context.Request.Method, context.Request.Path);
+        if (!context.Response.HasStarted)
+        {
+            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                schema_version = 1,
+                error = "An unexpected internal error occurred."
+            });
+        }
+    }
+});
+
+app.UseRateLimiter();
+
 app.MapGet("/", () => Results.Content(PlaygroundHtml.Page, "text/html; charset=utf-8"));
 
-app.MapGet("/health", (SearchEngine engine) =>
+app.MapGet("/health", async (ISender sender, CancellationToken ct) =>
 {
-    var stats = engine.Index.GetStats();
+    var stats = await sender.Send(new GetIndexStatsQuery(), ct);
     return Results.Ok(new
     {
         schema_version = 1,
         status = "ok",
+        version = "1.0.0",
         documents = stats.TotalDocuments,
         unique_terms = stats.UniqueTerms
     });
@@ -130,58 +207,49 @@ app.MapGet("/health", (SearchEngine engine) =>
 
 app.MapGet("/openapi.json", () => Results.Ok(OpenApiSpec.Build()));
 
-app.MapGet("/api/v1/search", (HttpRequest request, SearchEngine engine) =>
+var api = app.MapGroup("/api/v1").RequireRateLimiting("api");
+
+api.MapGet("/search", async (HttpRequest request, ISender sender, CancellationToken ct) =>
 {
     if (!TryReadSingleQueryParam(request, "q", out var qRaw))
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'q' must be provided at most once."
-        });
-    }
-
-    var q = qRaw.Trim();
-    if (q.Length == 0 || q.Length > 256 || ContainsControlCharacters(q))
-    {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'q' is required, must be 1..256 characters, and must not contain control characters."
-        });
+        return BadRequest("Query parameter 'q' must be provided at most once.");
     }
 
     if (!TryReadSingleQueryParam(request, "limit", out var limitRaw) ||
         !TryParseLimit(limitRaw, defaultValue: 10, out var limit))
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'limit' must be a single integer between 1 and 50."
-        });
+        return BadRequest("Query parameter 'limit' must be a single integer between 1 and 50.");
     }
 
     var fuzzy = true;
     if (!TryReadSingleQueryParam(request, "fuzzy", out var fuzzyRaw) ||
         (!string.IsNullOrWhiteSpace(fuzzyRaw) && !bool.TryParse(fuzzyRaw, out fuzzy)))
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'fuzzy' must be a single 'true' or 'false' value."
-        });
+        return BadRequest("Query parameter 'fuzzy' must be a single 'true' or 'false' value.");
     }
 
-    var result = engine.Search(q, new SearchOptions
+    if (!TryReadSingleQueryParam(request, "mode", out var modeRaw))
     {
-        Limit = limit,
-        Fuzzy = fuzzy
-    });
+        return BadRequest("Query parameter 'mode' must be provided at most once.");
+    }
 
+    SearchMode mode;
+    if (string.IsNullOrWhiteSpace(modeRaw))
+    {
+        mode = fuzzy ? SearchMode.Fuzzy : SearchMode.Exact;
+    }
+    else if (!TryParseMode(modeRaw, out mode))
+    {
+        return BadRequest("Query parameter 'mode' must be one of: exact, fuzzy, prefix.");
+    }
+
+    var result = await sender.Send(new SearchDocumentsQuery(qRaw, limit, mode), ct);
     return Results.Ok(new
     {
         schema_version = 1,
         query = result.Query,
+        mode = mode.ToString().ToLowerInvariant(),
         total_hits = result.TotalHits,
         did_you_mean = result.DidYouMean,
         corrections = result.Corrections,
@@ -190,38 +258,20 @@ app.MapGet("/api/v1/search", (HttpRequest request, SearchEngine engine) =>
     });
 });
 
-app.MapGet("/api/v1/suggest", (HttpRequest request, SearchEngine engine) =>
+api.MapGet("/suggest", async (HttpRequest request, ISender sender, CancellationToken ct) =>
 {
     if (!TryReadSingleQueryParam(request, "prefix", out var prefixRaw))
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'prefix' must be provided at most once."
-        });
-    }
-
-    var prefix = prefixRaw.Trim();
-    if (prefix.Length == 0 || prefix.Length > 256 || ContainsControlCharacters(prefix))
-    {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'prefix' is required, must be 1..256 characters, and must not contain control characters."
-        });
+        return BadRequest("Query parameter 'prefix' must be provided at most once.");
     }
 
     if (!TryReadSingleQueryParam(request, "limit", out var limitRaw) ||
         !TryParseLimit(limitRaw, defaultValue: 8, out var limit))
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Query parameter 'limit' must be a single integer between 1 and 50."
-        });
+        return BadRequest("Query parameter 'limit' must be a single integer between 1 and 50.");
     }
 
-    var result = engine.Suggest(prefix, limit);
+    var result = await sender.Send(new AutocompleteQuery(prefixRaw, limit), ct);
     return Results.Ok(new
     {
         schema_version = 1,
@@ -231,75 +281,139 @@ app.MapGet("/api/v1/suggest", (HttpRequest request, SearchEngine engine) =>
     });
 });
 
-app.MapGet("/api/v1/stats", (SearchEngine engine) =>
+api.MapGet("/stats", async (ISender sender, CancellationToken ct) =>
 {
-    var stats = engine.Index.GetStats();
-    var rssMb = Math.Round(Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0), 2);
+    var stats = await sender.Send(new GetIndexStatsQuery(), ct);
     return Results.Ok(new
     {
         schema_version = 1,
         total_documents = stats.TotalDocuments,
         unique_terms = stats.UniqueTerms,
-        avg_title_length = Math.Round(stats.AvgTitleLength, 3),
-        avg_heading_length = Math.Round(stats.AvgHeadingLength, 3),
-        avg_body_length = Math.Round(stats.AvgBodyLength, 3),
+        avg_title_length = stats.AvgTitleLength,
+        avg_heading_length = stats.AvgHeadingLength,
+        avg_body_length = stats.AvgBodyLength,
         total_bytes_indexed = stats.TotalBytesIndexed,
         last_indexed_utc = stats.LastIndexedUtc,
-        rss_mb = rssMb
+        rss_mb = stats.RssMb,
+        root_path = stats.RootPath,
+        watcher = new
+        {
+            enabled = stats.Watcher.Enabled,
+            running = stats.Watcher.Running,
+            reindex_runs = stats.Watcher.ReindexRuns,
+            debounce_ms = stats.Watcher.DebounceMs,
+            watched_folders = stats.Watcher.WatchedFolders,
+            last_reindex_utc = stats.Watcher.LastReindexUtc,
+            last_latency_ms = stats.Watcher.LastLatencyMs
+        }
     });
 });
 
-app.MapPost("/api/v1/index", async (SearchEngine engine, LexiconApiOptions opts, ReindexCoordinator coordinator, CancellationToken cancellationToken) =>
+api.MapPost("/index", async (ISender sender, CancellationToken ct) =>
 {
-    // Strict security boundary: only index the server-configured RootPath.
-    var root = string.IsNullOrWhiteSpace(opts.RootPath)
-        ? configuredRoot
-        : Path.GetFullPath(opts.RootPath);
-
-    if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+    var report = await sender.Send(new ReindexDirectoryCommand(), ct);
+    return Results.Ok(new
     {
-        return Results.BadRequest(new
-        {
-            schema_version = 1,
-            error = "Server RootPath is not configured or does not exist."
-        });
+        schema_version = 1,
+        added = report.Added,
+        updated = report.Updated,
+        removed = report.Removed,
+        unchanged = report.Unchanged,
+        skipped = report.Skipped,
+        total_documents = report.TotalDocuments,
+        unique_terms = report.UniqueTerms,
+        elapsed_ms = report.ElapsedMs
+    });
+});
+
+api.MapPost("/documents", async (DocumentPathRequest body, ISender sender, CancellationToken ct) =>
+{
+    var result = await sender.Send(new IndexDocumentCommand(body.Path ?? string.Empty), ct);
+    return Results.Ok(new
+    {
+        schema_version = 1,
+        path = result.Path,
+        added = result.Added,
+        total_documents = result.TotalDocuments,
+        unique_terms = result.UniqueTerms
+    });
+});
+
+api.MapDelete("/documents", async (HttpRequest request, ISender sender, CancellationToken ct) =>
+{
+    if (!TryReadSingleQueryParam(request, "path", out var pathRaw))
+    {
+        return BadRequest("Query parameter 'path' must be provided at most once.");
     }
 
-    await coordinator.EnterAsync(cancellationToken);
-    try
+    var result = await sender.Send(new DeleteDocumentCommand(pathRaw), ct);
+    return Results.Ok(new
     {
-        var extFilter = opts.Extensions.Length > 0 ? opts.Extensions : null;
-        var report = IncrementalIndexer.IndexDirectory(engine.Index, root, extFilter);
+        schema_version = 1,
+        path = result.Path,
+        deleted = result.Deleted,
+        total_documents = result.TotalDocuments,
+        unique_terms = result.UniqueTerms
+    });
+});
 
-        var indexPath = string.IsNullOrWhiteSpace(opts.IndexPath)
-            ? configuredIndexPath
-            : Path.GetFullPath(opts.IndexPath);
-
-        if (!string.IsNullOrEmpty(indexPath))
-        {
-            IndexSerializer.Save(engine.Index, indexPath);
-        }
-
-        return Results.Ok(new
-        {
-            schema_version = 1,
-            added = report.Added,
-            updated = report.Updated,
-            removed = report.Removed,
-            unchanged = report.Unchanged,
-            skipped = report.Skipped,
-            total_documents = report.TotalDocuments,
-            unique_terms = report.UniqueTerms,
-            elapsed_ms = report.ElapsedMs
-        });
-    }
-    finally
+api.MapGet("/documents/preview", async (HttpRequest request, ISender sender, CancellationToken ct) =>
+{
+    if (!TryReadSingleQueryParam(request, "path", out var pathRaw))
     {
-        coordinator.Release();
+        return BadRequest("Query parameter 'path' must be provided at most once.");
     }
+
+    var maxBytes = 65_536;
+    if (!TryReadSingleQueryParam(request, "max_bytes", out var maxBytesRaw) ||
+        (!string.IsNullOrWhiteSpace(maxBytesRaw) && (!int.TryParse(maxBytesRaw, out maxBytes) || maxBytes < 256 || maxBytes > 512_000)))
+    {
+        return BadRequest("Query parameter 'max_bytes' must be an integer between 256 and 512000.");
+    }
+
+    var preview = await sender.Send(new GetDocumentPreviewQuery(pathRaw, maxBytes), ct);
+    return Results.Ok(new
+    {
+        schema_version = 1,
+        path = preview.Path,
+        full_path = preview.FullPath,
+        title = preview.Title,
+        size_bytes = preview.SizeBytes,
+        total_lines = preview.TotalLines,
+        truncated = preview.Truncated,
+        content = preview.Content
+    });
+});
+
+api.MapGet("/folders", async (ISender sender, CancellationToken ct) =>
+{
+    var stats = await sender.Send(new GetIndexStatsQuery(), ct);
+    return Results.Ok(new
+    {
+        schema_version = 1,
+        watched_folders = stats.Watcher.WatchedFolders,
+        watcher_enabled = stats.Watcher.Enabled,
+        watcher_running = stats.Watcher.Running,
+        reindex_runs = stats.Watcher.ReindexRuns
+    });
+});
+
+api.MapPut("/folders", async (UpdateFoldersRequest body, ISender sender, CancellationToken ct) =>
+{
+    var snapshot = await sender.Send(new UpdateWatchedFoldersCommand(body.Folders ?? []), ct);
+    return Results.Ok(new
+    {
+        schema_version = 1,
+        watched_folders = snapshot.WatchedFolders,
+        watcher_active = snapshot.WatcherActive,
+        reindex_runs = snapshot.ReindexRuns
+    });
 });
 
 app.Run();
+
+static IResult BadRequest(string message) =>
+    Results.BadRequest(new { schema_version = 1, error = message });
 
 static bool TryReadSingleQueryParam(HttpRequest request, string key, out string value)
 {
@@ -312,19 +426,6 @@ static bool TryReadSingleQueryParam(HttpRequest request, string key, out string 
 
     value = values.Count == 1 ? (values[0] ?? string.Empty) : string.Empty;
     return true;
-}
-
-static bool ContainsControlCharacters(string value)
-{
-    foreach (var ch in value)
-    {
-        if (char.IsControl(ch))
-        {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 static bool TryParseLimit(string raw, int defaultValue, out int limit)
@@ -344,6 +445,30 @@ static bool TryParseLimit(string raw, int defaultValue, out int limit)
     limit = 0;
     return false;
 }
+
+static bool TryParseMode(string raw, out SearchMode mode)
+{
+    switch (raw.Trim().ToLowerInvariant())
+    {
+        case "exact":
+            mode = SearchMode.Exact;
+            return true;
+        case "fuzzy":
+            mode = SearchMode.Fuzzy;
+            return true;
+        case "prefix":
+        case "trie":
+            mode = SearchMode.Prefix;
+            return true;
+        default:
+            mode = SearchMode.Fuzzy;
+            return false;
+    }
+}
+
+internal sealed record DocumentPathRequest(string? Path);
+
+internal sealed record UpdateFoldersRequest(IReadOnlyList<string>? Folders);
 
 /// <summary>
 /// Exposed entry-point marker class for ASP.NET Core integration testing.

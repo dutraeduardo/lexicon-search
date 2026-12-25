@@ -3,8 +3,15 @@
 ## Design Goals
 
 1. **Zero external search/NLP dependencies:** `Lexicon.Core` references only the .NET 9 base class library (`<PackageReference>` count = 0).
-2. **Predictable concurrency:** Multiple readers execute BM25F queries, fuzzy expansions, and Trie suggestions concurrently while incremental reindexing writes atomically under `ReaderWriterLockSlim`.
-3. **Portfolio-grade clarity:** Explicit contracts, nullable reference types enabled, XML documentation comments, and `TreatWarningsAsErrors=true`.
+2. **Clean Architecture & CQRS (`v1.0.0`):** Strict inward-pointing dependency rules verified by `ArchitectureAndCqrsTests`:
+   - `Lexicon.Core` → BCL only (zero project or NuGet references).
+   - `Lexicon.Application` → `Lexicon.Core` (+ MediatR, FluentValidation, logging abstractions). Hosts CQRS commands/queries, `LoggingBehavior`, `ValidationBehavior`, ports (`ISearchIndexPort`, `IDocumentPreviewPort`, `IWatchedFoldersStore`, `IReindexCoordinator`), and typed exceptions (`LexiconSecurityException`, `LexiconNotFoundException`).
+   - `Lexicon.Infrastructure` → `Lexicon.Application`, `Lexicon.Core`. Implements `LexiconIndexStore`, `SafeFileReader`, `IndexWatchService`, and `ReindexCoordinator`.
+   - `Lexicon.Api` → `Lexicon.Application`, `Lexicon.Infrastructure`. Thin HTTP adapter dispatching via `ISender`, enforcing CSP/security headers and fixed-window rate limiting.
+   - `Lexicon.Cli` → `Lexicon.Core` (standalone local CLI + benchmark runner).
+3. **Predictable concurrency:** Multiple readers execute BM25F queries, fuzzy expansions, and Trie suggestions concurrently while incremental reindexing writes atomically under `ReaderWriterLockSlim`.
+4. **Native desktop client (`desktop/` -> `lexicon-desktop`):** 100% Rust (`eframe`/`egui` 0.31, `glow`, `wayland`, `x11`), zero WebView, `#![forbid(unsafe_code)]`, using background worker threads over `mpsc` channels so network I/O (`ureq`) never stalls rendering.
+5. **Portfolio-grade clarity:** Explicit contracts, nullable reference types enabled, XML documentation comments, and `TreatWarningsAsErrors=true`.
 
 ## Component Complexity
 
@@ -79,11 +86,12 @@ Any magic mismatch, unsupported version, checksum failure, oversized file (`> 25
 
 Note: `PostingEntry.Positions[]` stores ordered token positions from the document `Body` field (which includes the Markdown H1 line and full file content in `DocumentParser.ParseContent`).
 
-## Security Boundaries (`Lexicon.Api`)
+## Security Boundaries (`Lexicon.Api` & `Lexicon.Infrastructure`)
 
-- **Path Traversal & Symlink Protection:** `POST /api/v1/index` ignores any client-supplied body/query path and reindexes strictly the server-configured `Lexicon:RootPath` (`LEXICON_ROOT_PATH`). `DocumentParser.IsContainedInRoot` enforces trailing-separator-safe containment (blocking sibling-prefix collisions), `IncrementalIndexer` skips directory symlinks (preventing recursion loops), and file symlinks resolving outside root are rejected.
-- **Reindex Serialization:** Both `POST /api/v1/index` and `IndexWatchService` coordinate through `ReindexCoordinator` (`SemaphoreSlim(1, 1)`) so concurrent reindex/persist cycles never overwrite each other out of order.
-- **Input Validation:** `q` and `prefix` must be single-valued, non-empty, $\le 256$ chars, and free of control characters; `limit` must be a single integer in `1..50`; `fuzzy` must be a single boolean; invalid values return HTTP `400 Bad Request`.
+- **Path Traversal & Symlink Protection:** `SafeFileReader.ResolveContainedPath` rejects empty paths, null bytes, `..` traversal segments, non-contained absolute paths, binary files, and symlinks escaping configured roots (returning HTTP `403 Forbidden`). `POST /api/v1/index` reindexes strictly server-configured `RootPath`/watched folders. `PUT /api/v1/folders` validates absolute, existing, non-system directories (blocking `/`, `/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`, `/var/run`). `DocumentParser.IsContainedInRoot` enforces trailing-separator-safe containment (blocking sibling-prefix collisions), and `IncrementalIndexer` skips directory symlinks.
+- **Reindex Serialization:** `POST /api/v1/index`, document mutations, `PUT /api/v1/folders`, and `IndexWatchService` coordinate through `ReindexCoordinator` (`SemaphoreSlim(1, 1)`) so concurrent reindex/persist cycles never overwrite each other out of order.
+- **Input Validation & Rate Limiting:** CQRS requests pass through `ValidationBehavior` (`FluentValidation`), mapping errors to HTTP `400 Bad Request`. Query parameters (`q`, `prefix`, `limit`, `fuzzy`, `mode`, `max_bytes`, `path`) must be single-valued and control-character-free. All `/api/v1/*` routes enforce a per-IP fixed-window rate limiter (`LEXICON_RATE_LIMIT_PER_MIN`, returning HTTP `429 Too Many Requests`).
 - **Response Hardening:** All responses include strict `Content-Security-Policy` (`default-src 'none'`, SHA-256 `script-src` hash, zero `'unsafe-inline'` scripts, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `Permissions-Policy`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Responses under `/api/*` also include `Cache-Control: no-store`.
 - **Safe Document Ingestion:** Skips files $> 2$ MiB, binary files (NUL byte in first 8 KiB), escaping/dangling symlinks, and build/VCS directories (`.git`, `node_modules`, `bin`, `obj`, `target`, `.godot`, etc.).
 - **Safe Binary Loading:** `IndexSerializer.Load` enforces `MaxIndexFileSizeBytes` (256 MiB), validates all counts/deltas/references/trailing bytes, and maps malformed payloads strictly to `InvalidDataException`.
+- **Safe Native Desktop Client (`lexicon-desktop`):** Compiled with `#![forbid(unsafe_code)]` in both library and binary crates; opens parent directories directly via `Command::new("xdg-open" | "open" | "explorer").arg(target)` with no shell interpolation.
