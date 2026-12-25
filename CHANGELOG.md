@@ -2,6 +2,18 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
+## [Unreleased]
+
+### Fixed & Polished
+- **Core Thread-Safety & Input Guards (`InvertedIndex.cs`, `LevenshteinMatcher.cs`):**
+  - Marked `_analyzer` as `volatile` in `InvertedIndex` for safe lock-free tokenization against concurrent `ReplaceState`.
+  - Guarded `InvertedIndex.RemoveDocument` to return `false` on null/empty paths without throwing.
+  - Guarded `LevenshteinMatcher.DamerauLevenshteinDistance` with `ArgumentOutOfRangeException.ThrowIfNegative(maxDistance)`.
+  - Fixed XML `<returns>` documentation on `InvertedIndex.GetFileStates()`.
+- **Watcher Shutdown Safety (`IndexWatchService.cs`):**
+  - Detached `_watcher` under `_debounceLock` in `StopWatcher()` before disabling/disposing outside the lock, and simplified the redundant directory branch in `ShouldIgnorePath`.
+- **XML Docs & Tests:** Completed `<param>`/`<returns>` XML docs across `Lexicon.Cli` and `Lexicon.Api` public members (`Program.Main`, `BenchmarkRunner.Run`, `LatencyStats`, `BenchmarkReport`, `OpenApiSpec.Build`, `ReindexCoordinator.EnterAsync`); added regression coverage bringing xUnit tests to **53/53 PASS** (0 warnings, 0 `CS1591`).
+
 ## [0.2.1] - 2026-12-25
 
 ### Security & Integrity Hardening

@@ -223,12 +223,8 @@ public sealed class IndexWatchService : BackgroundService
             }
             else if (Directory.Exists(normalizedFull))
             {
-                var dirInfo = new DirectoryInfo(normalizedFull);
-                if (dirInfo.LinkTarget is not null || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    return true;
-                }
-
+                // Directory creation/modification events (including symlinks) do not require a pass;
+                // file events inside real directories fire separately, while deletions fall through below.
                 return true;
             }
         }
@@ -383,6 +379,7 @@ public sealed class IndexWatchService : BackgroundService
 
     private void StopWatcher()
     {
+        FileSystemWatcher? watcherToDispose;
         lock (_debounceLock)
         {
             try
@@ -402,18 +399,20 @@ public sealed class IndexWatchService : BackgroundService
             {
                 // Already disposed.
             }
+
+            watcherToDispose = _watcher;
+            _watcher = null;
         }
 
-        if (_watcher is not null)
+        if (watcherToDispose is not null)
         {
-            _watcher.EnableRaisingEvents = false;
-            _watcher.Created -= OnFileChanged;
-            _watcher.Changed -= OnFileChanged;
-            _watcher.Deleted -= OnFileChanged;
-            _watcher.Renamed -= OnFileRenamed;
-            _watcher.Error -= OnWatcherError;
-            _watcher.Dispose();
-            _watcher = null;
+            watcherToDispose.EnableRaisingEvents = false;
+            watcherToDispose.Created -= OnFileChanged;
+            watcherToDispose.Changed -= OnFileChanged;
+            watcherToDispose.Deleted -= OnFileChanged;
+            watcherToDispose.Renamed -= OnFileRenamed;
+            watcherToDispose.Error -= OnWatcherError;
+            watcherToDispose.Dispose();
         }
     }
 

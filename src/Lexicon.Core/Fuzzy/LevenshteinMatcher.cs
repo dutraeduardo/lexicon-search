@@ -144,6 +144,8 @@ public sealed class LevenshteinMatcher
     /// <returns>Edit distance, or a value greater than <paramref name="maxDistance"/> if outside threshold.</returns>
     public static int DamerauLevenshteinDistance(ReadOnlySpan<char> source, ReadOnlySpan<char> target, int maxDistance = int.MaxValue)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxDistance);
+
         if (source.SequenceEqual(target))
         {
             return 0;

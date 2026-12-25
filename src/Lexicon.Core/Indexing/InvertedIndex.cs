@@ -21,7 +21,7 @@ public sealed class InvertedIndex : IDisposable
     private readonly PrefixTrie _trie = new();
     private readonly LevenshteinMatcher _fuzzyMatcher = new();
 
-    private TextAnalyzer _analyzer;
+    private volatile TextAnalyzer _analyzer;
     private int _nextDocId = 1;
     private long _totalTitleLength;
     private long _totalHeadingLength;
@@ -134,6 +134,11 @@ public sealed class InvertedIndex : IDisposable
     /// <returns><see langword="true"/> if removed; otherwise <see langword="false"/>.</returns>
     public bool RemoveDocument(string relativePath)
     {
+        if (string.IsNullOrEmpty(relativePath))
+        {
+            return false;
+        }
+
         var normalized = relativePath.Replace('\\', '/');
         _lock.EnterWriteLock();
         try
@@ -231,7 +236,7 @@ public sealed class InvertedIndex : IDisposable
     /// <summary>
     /// Returns a snapshot of indexed document file metadata keyed by relative path for incremental diffing.
     /// </summary>
-    /// <returns>Dictionary mapping relative path to <see cref="DocumentRecord"/>.</returns>
+    /// <returns>Dictionary mapping relative path to <c>(FileSizeBytes, LastWriteUtcTicks, ContentHash)</c>.</returns>
     public Dictionary<string, (long FileSizeBytes, long LastWriteUtcTicks, ulong ContentHash)> GetFileStates()
     {
         _lock.EnterReadLock();

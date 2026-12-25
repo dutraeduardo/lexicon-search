@@ -21,6 +21,8 @@ public static class Program
     /// <summary>
     /// Runs the CLI command specified in <paramref name="args"/>.
     /// </summary>
+    /// <param name="args">Command-line arguments passed to the <c>lexicon</c> executable.</param>
+    /// <returns>Exit code (<c>0</c> on success, <c>1</c> on usage or input error).</returns>
     public static int Main(string[] args)
     {
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")

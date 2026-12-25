@@ -135,7 +135,7 @@ lexicon-search/
 │   ├── Lexicon.Cli/     # Dependency-free CLI + reproducible benchmark runner
 │   └── Lexicon.Api/     # ASP.NET Core Minimal API, FileSystemWatcher & GET / Playground
 ├── tests/
-│   └── Lexicon.Tests/   # 52 xUnit unit, concurrency, security, watcher, serialization & HTTP tests
+│   └── Lexicon.Tests/   # 53 xUnit unit, concurrency, security, watcher, serialization & HTTP tests
 ├── specs/               # SDD specifications (AC-01..AC-22)
 ├── harness/             # Spec-to-test traceability matrix
 ├── docs/                # Architecture, benchmarks & PT-BR guide

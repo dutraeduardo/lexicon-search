@@ -18,6 +18,7 @@ public sealed class ReindexCoordinator : IDisposable
     /// Asynchronously waits to enter the reindex gate.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A task that completes when the gate has been acquired.</returns>
     public Task EnterAsync(CancellationToken cancellationToken) => _gate.WaitAsync(cancellationToken);
 
     /// <summary>

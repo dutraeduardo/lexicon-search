@@ -72,4 +72,13 @@ public sealed class LevenshteinMatcherTests
         Assert.Contains(fuzzy.Corrections, c => c.Original == "levenshtin" && c.Corrected == "levenshtein" && c.Distance == 1);
         Assert.Equal("levenshtein", fuzzy.DidYouMean);
     }
+
+    [Fact]
+    public void RejectsNegativeMaxDistanceAndEmptyRemovePath()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => LevenshteinMatcher.DamerauLevenshteinDistance("abc", "def", maxDistance: -1));
+
+        using var index = new InvertedIndex();
+        Assert.False(index.RemoveDocument(string.Empty));
+    }
 }

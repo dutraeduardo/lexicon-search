@@ -8,6 +8,7 @@ public static class OpenApiSpec
     /// <summary>
     /// Returns the structured OpenAPI 3.1 specification object for serialization as JSON.
     /// </summary>
+    /// <returns>Anonymous object graph matching the OpenAPI 3.1 JSON schema.</returns>
     public static object Build() => new
     {
         openapi = "3.1.0",

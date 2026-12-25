@@ -74,6 +74,9 @@ public static class BenchmarkRunner
     /// <summary>
     /// Executes the synthetic benchmark suite and returns structured metrics.
     /// </summary>
+    /// <param name="docCount">Number of synthetic documents to generate (clamped to <c>100..50000</c>).</param>
+    /// <param name="queryCount">Number of queries per benchmark workload (clamped to <c>50..10000</c>).</param>
+    /// <returns>Measured throughput, memory, binary size, and latency percentile report.</returns>
     public static BenchmarkReport Run(int docCount, int queryCount)
     {
         docCount = Math.Clamp(docCount, 100, 50000);
@@ -275,11 +278,32 @@ public static class BenchmarkRunner
 /// <summary>
 /// Percentile latency summary in milliseconds.
 /// </summary>
+/// <param name="P50">Median (50th percentile) latency in milliseconds.</param>
+/// <param name="P95">95th percentile latency in milliseconds.</param>
+/// <param name="P99">99th percentile latency in milliseconds.</param>
+/// <param name="Mean">Arithmetic mean latency in milliseconds.</param>
 public sealed record LatencyStats(double P50, double P95, double P99, double Mean);
 
 /// <summary>
 /// Structured output produced by <c>lexicon bench</c>.
 /// </summary>
+/// <param name="SchemaVersion">JSON schema version emitted by the report.</param>
+/// <param name="Seed">Fixed PRNG seed used to generate the synthetic corpus.</param>
+/// <param name="DotnetVersion">.NET runtime version string.</param>
+/// <param name="OsDescription">Operating system description.</param>
+/// <param name="ProcessorCount">Logical processor count on the host.</param>
+/// <param name="Documents">Number of indexed synthetic documents.</param>
+/// <param name="UniqueTerms">Number of unique vocabulary terms indexed.</param>
+/// <param name="Queries">Number of queries executed per latency workload.</param>
+/// <param name="SourceSizeMb">Total raw corpus size in MiB.</param>
+/// <param name="BinaryIndexSizeMb">Serialized <c>.lex</c> index size in MiB.</param>
+/// <param name="ManagedMemoryMb">Managed heap delta after indexing in MiB.</param>
+/// <param name="IndexElapsedMs">Total indexing duration in milliseconds.</param>
+/// <param name="DocsPerSecond">Measured indexing throughput in documents per second.</param>
+/// <param name="MbPerSecond">Measured indexing throughput in MiB per second.</param>
+/// <param name="ExactLatencyMs">Latency statistics for exact BM25F queries.</param>
+/// <param name="FuzzyLatencyMs">Latency statistics for Damerau-Levenshtein fuzzy queries.</param>
+/// <param name="TrieLatencyMs">Latency statistics for prefix Trie autocomplete queries.</param>
 public sealed record BenchmarkReport(
     int SchemaVersion,
     int Seed,
