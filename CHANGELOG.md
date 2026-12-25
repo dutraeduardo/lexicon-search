@@ -12,7 +12,7 @@ All notable changes to `lexicon-search` are documented in this file.
   - Fixed XML `<returns>` documentation on `InvertedIndex.GetFileStates()`.
 - **Watcher Shutdown Safety (`IndexWatchService.cs`):**
   - Detached `_watcher` under `_debounceLock` in `StopWatcher()` before disabling/disposing outside the lock, and simplified the redundant directory branch in `ShouldIgnorePath`.
-- **XML Docs & Tests:** Completed `<param>`/`<returns>` XML docs across `Lexicon.Cli` and `Lexicon.Api` public members (`Program.Main`, `BenchmarkRunner.Run`, `LatencyStats`, `BenchmarkReport`, `OpenApiSpec.Build`, `ReindexCoordinator.EnterAsync`); added regression coverage bringing xUnit tests to **53/53 PASS** (0 warnings, 0 `CS1591`).
+- **XML Docs & Tests:** Completed `<param>`/`<returns>` XML docs across `Lexicon.Cli` and `Lexicon.Api` public members (`Program.Main`, `BenchmarkRunner.Run`, `LatencyStats`, `BenchmarkReport`, `OpenApiSpec.Build`, `ReindexCoordinator.EnterAsync`); stabilized `IndexWatchServiceTests` against `ReindexRuns` increment race after delete; added regression coverage bringing xUnit tests to **53/53 PASS** (0 warnings, 0 `CS1591`).
 
 ## [0.2.1] - 2026-12-25
 

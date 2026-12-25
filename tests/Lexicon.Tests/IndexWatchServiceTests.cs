@@ -58,11 +58,17 @@ public sealed class IndexWatchServiceTests : IDisposable
                 () => engine.Search("updatedtoken").TotalHits == 1 && engine.Search("watchertoken").TotalHits == 0,
                 timeoutMs: 4000);
 
-            // Delete the created file.
+            // Delete the created file and wait for the reindex pass (including ReindexRuns increment) to complete.
+            var runsBeforeDelete = watcher.ReindexRuns;
             File.Delete(addedPath);
-            await WaitUntilAsync(() => engine.Search("updatedtoken").TotalHits == 0, timeoutMs: 4000);
+            await WaitUntilAsync(
+                () => engine.Search("updatedtoken").TotalHits == 0 && watcher.ReindexRuns > runsBeforeDelete,
+                timeoutMs: 4000);
 
             Assert.True(watcher.ReindexRuns >= 1);
+
+            // Allow any trailing filesystem event / Save completion from the delete pass to settle.
+            await Task.Delay(250);
 
             // Atomic temp file pattern (.lex.<guid>.tmp) and sibling prefix paths must be ignored.
             var runsBefore = watcher.ReindexRuns;
