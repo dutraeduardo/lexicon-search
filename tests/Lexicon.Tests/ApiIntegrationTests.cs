@@ -1,0 +1,124 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Xunit;
+
+namespace Lexicon.Tests;
+
+public sealed class ApiIntegrationTests : IDisposable
+{
+    private readonly string _tempRoot;
+    private readonly string _tempIndex;
+    private readonly WebApplicationFactory<Program> _factory;
+    private readonly HttpClient _client;
+
+    public ApiIntegrationTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"lexicon-api-{Guid.NewGuid():N}");
+        _tempIndex = Path.Combine(_tempRoot, "state.lex");
+        Directory.CreateDirectory(_tempRoot);
+
+        File.WriteAllText(
+            Path.Combine(_tempRoot, "ranking.md"),
+            "# Okapi BM25F Ranking\n## Scoring\nInverted index scoring with Damerau-Levenshtein fuzzy recovery.");
+        File.WriteAllText(
+            Path.Combine(_tempRoot, "trie.cs"),
+            "public sealed class PrefixTrie { public void Suggest() {} }");
+
+        _factory = new WebApplicationFactory<Program>()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseSetting("Lexicon:RootPath", _tempRoot);
+                builder.UseSetting("Lexicon:IndexPath", _tempIndex);
+            });
+
+        _client = _factory.CreateClient();
+    }
+
+    [Fact]
+    public async Task EndpointsReturnExpectedSchemaAndSecurityHeaders()
+    {
+        var health = await _client.GetAsync("/health");
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+        AssertSecurityHeaders(health);
+        var healthJson = await health.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, healthJson.GetProperty("schema_version").GetInt32());
+        Assert.Equal("ok", healthJson.GetProperty("status").GetString());
+
+        var search = await _client.GetAsync("/api/v1/search?q=levenshtin&limit=5&fuzzy=true");
+        Assert.Equal(HttpStatusCode.OK, search.StatusCode);
+        AssertSecurityHeaders(search);
+        var searchJson = await search.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, searchJson.GetProperty("schema_version").GetInt32());
+        Assert.True(searchJson.GetProperty("total_hits").GetInt32() >= 1);
+        Assert.True(searchJson.GetProperty("corrections").GetArrayLength() >= 1);
+
+        var suggest = await _client.GetAsync("/api/v1/suggest?prefix=pre&limit=5");
+        Assert.Equal(HttpStatusCode.OK, suggest.StatusCode);
+        AssertSecurityHeaders(suggest);
+        var suggestJson = await suggest.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, suggestJson.GetProperty("schema_version").GetInt32());
+        Assert.True(suggestJson.GetProperty("suggestions").GetArrayLength() >= 1);
+
+        var stats = await _client.GetAsync("/api/v1/stats");
+        Assert.Equal(HttpStatusCode.OK, stats.StatusCode);
+        AssertSecurityHeaders(stats);
+        var statsJson = await stats.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, statsJson.GetProperty("schema_version").GetInt32());
+        Assert.Equal(2, statsJson.GetProperty("total_documents").GetInt32());
+        Assert.True(statsJson.GetProperty("rss_mb").GetDouble() > 0);
+
+        var reindex = await _client.PostAsync("/api/v1/index", content: null);
+        Assert.Equal(HttpStatusCode.OK, reindex.StatusCode);
+        AssertSecurityHeaders(reindex);
+        var reindexJson = await reindex.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, reindexJson.GetProperty("schema_version").GetInt32());
+        Assert.Equal(2, reindexJson.GetProperty("unchanged").GetInt32());
+
+        var openApi = await _client.GetAsync("/openapi.json");
+        Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
+        var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
+    }
+
+    [Theory]
+    [InlineData("/api/v1/search?q=")]
+    [InlineData("/api/v1/search?q=bm25&limit=0")]
+    [InlineData("/api/v1/search?q=bm25&limit=99")]
+    [InlineData("/api/v1/search?q=bm25&fuzzy=maybe")]
+    [InlineData("/api/v1/suggest?prefix=")]
+    [InlineData("/api/v1/suggest?prefix=bm&limit=51")]
+    public async Task InvalidQueryParametersReturnBadRequest(string url)
+    {
+        var response = await _client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        AssertSecurityHeaders(response);
+    }
+
+    [Fact]
+    public async Task OversizedQueryReturnsBadRequest()
+    {
+        var huge = new string('a', 300);
+        var response = await _client.GetAsync($"/api/v1/search?q={huge}");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    private static void AssertSecurityHeaders(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.TryGetValues("X-Content-Type-Options", out var nosniff));
+        Assert.Contains("nosniff", nosniff);
+        Assert.True(response.Headers.TryGetValues("Referrer-Policy", out var referrer));
+        Assert.Contains("no-referrer", referrer);
+    }
+
+    public void Dispose()
+    {
+        _client.Dispose();
+        _factory.Dispose();
+        if (Directory.Exists(_tempRoot))
+        {
+            Directory.Delete(_tempRoot, recursive: true);
+        }
+    }
+}

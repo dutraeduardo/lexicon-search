@@ -1,0 +1,15 @@
+bin/
+obj/
+*.lex
+*.lex.*.tmp
+*.user
+*.suo
+*.cache
+.vs/
+.idea/
+.vscode/
+TestResults/
+coverage/
+*.log
+.env
+.env.*

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "project": "lexicon-search",
+  "mappings": [
+    { "ac": "AC-01", "spec": "specs/001-inverted-index-and-bm25.spec.md", "test": "TextAnalyzerTests.NormalizesPortugueseDiacritics" },
+    { "ac": "AC-02", "spec": "specs/001-inverted-index-and-bm25.spec.md", "test": "TextAnalyzerTests.SplitsCodeIdentifiersAndKeepsJoinedForm" },
+    { "ac": "AC-03", "spec": "specs/001-inverted-index-and-bm25.spec.md", "test": "TextAnalyzerTests.FiltersStopwordsAndAppliesLightStemming" },
+    { "ac": "AC-04", "spec": "specs/001-inverted-index-and-bm25.spec.md", "test": "Bm25ScorerTests" },
+    { "ac": "AC-05", "spec": "specs/001-inverted-index-and-bm25.spec.md", "test": "ConcurrencyTests.ConcurrentReadersDuringReindexingDoNotThrow" },
+    { "ac": "AC-06", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "PrefixTrieTests" },
+    { "ac": "AC-07", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "LevenshteinMatcherTests" },
+    { "ac": "AC-08", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "LevenshteinMatcherTests.FuzzySearchRecoversTypoAndReportsCorrection" },
+    { "ac": "AC-09", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "IncrementalIndexerTests.TracksAddUpdateRemoveAndUnchanged" },
+    { "ac": "AC-10", "spec": "specs/002-trie-fuzzy-and-incremental-storage.spec.md", "test": "IndexSerializerTests.SaveAndLoadPreservesRankingsAndSuggestions" },
+    { "ac": "AC-11", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" },
+    { "ac": "AC-12", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "ApiIntegrationTests.InvalidQueryParametersReturnBadRequest" },
+    { "ac": "AC-13", "spec": "specs/003-cli-api-and-benchmarks.spec.md", "test": "BenchmarkCliSmoke" }
+  ]
+}

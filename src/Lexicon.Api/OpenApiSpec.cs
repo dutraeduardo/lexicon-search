@@ -1,0 +1,87 @@
+namespace Lexicon.Api;
+
+/// <summary>
+/// Serves a clean OpenAPI 3.1 document without requiring external NuGet dependencies.
+/// </summary>
+public static class OpenApiSpec
+{
+    /// <summary>
+    /// Returns the structured OpenAPI 3.1 specification object for serialization as JSON.
+    /// </summary>
+    public static object Build() => new
+    {
+        openapi = "3.1.0",
+        info = new
+        {
+            title = "Lexicon Search API",
+            version = "0.1.0",
+            description = "Local full-text search engine REST API backed by an inverted index, Okapi BM25F, prefix Trie, and Damerau-Levenshtein fuzzy matcher in pure C# .NET 9."
+        },
+        paths = new Dictionary<string, object>
+        {
+            ["/health"] = new
+            {
+                get = new
+                {
+                    summary = "Health check",
+                    responses = new { _200 = new { description = "Service is healthy" } }
+                }
+            },
+            ["/api/v1/search"] = new
+            {
+                get = new
+                {
+                    summary = "Full-text BM25F search with optional fuzzy expansion",
+                    parameters = new object[]
+                    {
+                        new { name = "q", @in = "query", required = true, schema = new { type = "string", minLength = 1, maxLength = 256 } },
+                        new { name = "limit", @in = "query", required = false, schema = new { type = "integer", minimum = 1, maximum = 50, @default = 10 } },
+                        new { name = "fuzzy", @in = "query", required = false, schema = new { type = "boolean", @default = true } }
+                    },
+                    responses = new
+                    {
+                        _200 = new { description = "Ranked search hits" },
+                        _400 = new { description = "Invalid query parameter" }
+                    }
+                }
+            },
+            ["/api/v1/suggest"] = new
+            {
+                get = new
+                {
+                    summary = "Trie prefix autocomplete",
+                    parameters = new object[]
+                    {
+                        new { name = "prefix", @in = "query", required = true, schema = new { type = "string", minLength = 1, maxLength = 256 } },
+                        new { name = "limit", @in = "query", required = false, schema = new { type = "integer", minimum = 1, maximum = 50, @default = 8 } }
+                    },
+                    responses = new
+                    {
+                        _200 = new { description = "Ordered term suggestions" },
+                        _400 = new { description = "Invalid prefix or limit parameter" }
+                    }
+                }
+            },
+            ["/api/v1/stats"] = new
+            {
+                get = new
+                {
+                    summary = "Index and process memory statistics",
+                    responses = new { _200 = new { description = "Current index stats and RSS in MB" } }
+                }
+            },
+            ["/api/v1/index"] = new
+            {
+                post = new
+                {
+                    summary = "Trigger incremental reindex strictly inside server-configured RootPath",
+                    responses = new
+                    {
+                        _200 = new { description = "Incremental indexing report" },
+                        _400 = new { description = "RootPath is not configured on the server" }
+                    }
+                }
+            }
+        }
+    };
+}

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore
+        run: dotnet restore LexiconSearch.sln
+
+      - name: Build (Release)
+        run: dotnet build LexiconSearch.sln --configuration Release --no-restore
+
+      - name: Test (Release)
+        run: dotnet test LexiconSearch.sln --configuration Release --no-build --verbosity normal
+
+      - name: Benchmark Smoke
+        run: dotnet run --project src/Lexicon.Cli --configuration Release --no-build -- bench --docs 1000 --queries 200 --json
+
+      - name: Harness Check
+        run: node scripts/harness-check.mjs
