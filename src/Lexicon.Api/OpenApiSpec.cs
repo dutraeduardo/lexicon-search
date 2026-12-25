@@ -95,6 +95,19 @@ public static class OpenApiSpec
             },
             ["/api/v1/documents"] = new
             {
+                get = new
+                {
+                    summary = "List recently modified indexed documents",
+                    parameters = new object[]
+                    {
+                        new { name = "limit", @in = "query", required = false, schema = new { type = "integer", minimum = 1, maximum = 200, @default = 50 } }
+                    },
+                    responses = new
+                    {
+                        _200 = new { description = "List of indexed documents" },
+                        _400 = new { description = "Invalid limit parameter" }
+                    }
+                },
                 post = new
                 {
                     summary = "Index or re-index a single document within configured roots",

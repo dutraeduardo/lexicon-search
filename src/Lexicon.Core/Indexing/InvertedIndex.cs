@@ -257,6 +257,33 @@ public sealed class InvertedIndex : IDisposable
     }
 
     /// <summary>
+    /// Returns the most recently modified indexed documents, ordered newest first.
+    /// </summary>
+    /// <param name="limit">Maximum number of documents to return.</param>
+    /// <returns>List of <see cref="DocumentRecord"/> ordered by descending modification timestamp.</returns>
+    public IReadOnlyList<DocumentRecord> GetRecentDocuments(int limit)
+    {
+        if (limit <= 0)
+        {
+            return [];
+        }
+
+        _lock.EnterReadLock();
+        try
+        {
+            return _documents.Values
+                .OrderByDescending(d => d.LastWriteUtcTicks)
+                .ThenBy(d => d.RelativePath, StringComparer.OrdinalIgnoreCase)
+                .Take(limit)
+                .ToArray();
+        }
+        finally
+        {
+            _lock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
     /// Executes a read-locked callback with direct consistent access to internal index structures.
     /// </summary>
     /// <typeparam name="T">Return type of the read operation.</typeparam>

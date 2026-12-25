@@ -1,6 +1,6 @@
 [package]
 name = "lexicon-desktop"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Native 100% Rust desktop client (eframe/egui) for lexicon-search"
 license = "MIT"

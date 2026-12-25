@@ -1,10 +1,27 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:5000";
-pub const MAX_HISTORY_ITEMS: usize = 15;
+pub const MAX_HISTORY_ITEMS: usize = 12;
 pub const MAX_LATENCY_SAMPLES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Tema Escuro",
+            Self::Light => "Tema Claro",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,9 +42,17 @@ impl SearchMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Exact => "Exact",
-            Self::Fuzzy => "Fuzzy",
-            Self::Prefix => "Prefix/Trie",
+            Self::Exact => "Exata",
+            Self::Fuzzy => "Aproximada",
+            Self::Prefix => "Prefixo",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Exact => "Encontra exatamente as palavras digitadas, sem variações.",
+            Self::Fuzzy => "Tolera pequenos erros de digitação e acentos (padrão recomendado).",
+            Self::Prefix => "Encontra palavras que começam com o texto que você digitou.",
         }
     }
 }
@@ -63,6 +88,26 @@ pub struct SearchResponse {
     pub latency_ms: f64,
     #[serde(default)]
     pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DocumentListItem {
+    pub path: String,
+    pub title: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub last_modified_utc: Option<String>,
+    #[serde(default)]
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DocumentsResponse {
+    pub schema_version: i32,
+    pub total_documents: usize,
+    #[serde(default)]
+    pub documents: Vec<DocumentListItem>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -195,6 +240,108 @@ pub fn parse_snippet_spans(snippet: &str) -> Vec<SnippetSpan> {
     spans
 }
 
+/// Extracts searchable display terms from a user query (skipping filters and exclusions).
+pub fn extract_highlight_terms(query: &str, matched_terms: &[String]) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+
+    for raw in query.split_whitespace() {
+        let cleaned = raw
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | ':'))
+            .trim();
+        if cleaned.is_empty() || cleaned.starts_with('-') {
+            continue;
+        }
+        let lower = cleaned.to_lowercase();
+        if lower.starts_with("ext:") || lower.starts_with("path:") || lower.starts_with("tipo:") {
+            continue;
+        }
+        if cleaned.chars().count() >= 2 && !terms.iter().any(|t| t.eq_ignore_ascii_case(cleaned)) {
+            terms.push(cleaned.to_string());
+        }
+    }
+
+    for matched in matched_terms {
+        let trimmed = matched.trim();
+        if trimmed.chars().count() >= 2 && !terms.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+            terms.push(trimmed.to_string());
+        }
+    }
+
+    // Prefer longer terms first so overlapping matches highlight the fullest phrase.
+    terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    terms.truncate(12);
+    terms
+}
+
+/// Returns non-overlapping UTF-8-safe byte ranges in `text` matching any term (case-insensitive).
+pub fn find_highlight_ranges(text: &str, terms: &[String], max_matches: usize) -> Vec<(usize, usize)> {
+    if text.is_empty() || terms.is_empty() || max_matches == 0 {
+        return Vec::new();
+    }
+
+    // Lowercase per char while tracking exact byte offsets in the original string.
+    let mut lowered = String::with_capacity(text.len());
+    let mut map_offsets: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (byte_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            let start = lowered.len();
+            lowered.push(lc);
+            let added = lowered.len() - start;
+            for _ in 0..added {
+                map_offsets.push(byte_idx);
+            }
+        }
+    }
+    map_offsets.push(text.len());
+
+    let lowered_terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if lowered_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0;
+
+    while cursor < lowered.len() && ranges.len() < max_matches {
+        let mut best: Option<(usize, usize)> = None;
+        for term in &lowered_terms {
+            if let Some(rel) = lowered[cursor..].find(term.as_str()) {
+                let start = cursor + rel;
+                let end = start + term.len();
+                match best {
+                    None => best = Some((start, end)),
+                    Some((b_start, b_end)) => {
+                        if start < b_start || (start == b_start && end > b_end) {
+                            best = Some((start, end));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((l_start, l_end)) = best else {
+            break;
+        };
+
+        let orig_start = map_offsets.get(l_start).copied().unwrap_or(text.len());
+        let orig_end = map_offsets.get(l_end).copied().unwrap_or(text.len());
+        if orig_start < orig_end
+            && text.is_char_boundary(orig_start)
+            && text.is_char_boundary(orig_end)
+        {
+            ranges.push((orig_start, orig_end));
+        }
+
+        cursor = l_end.max(cursor + 1);
+    }
+
+    ranges
+}
+
 /// Normalizes the API base URL (trimming trailing slashes and defaulting empty input).
 pub fn normalize_api_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -210,10 +357,75 @@ pub fn normalize_api_url(raw: &str) -> String {
 
 /// Extracts a clean file extension badge from a relative or multi-root path.
 pub fn file_extension_badge(path: &str) -> String {
-    let clean = path.split(':').next_back().unwrap_or(path);
+    let clean = strip_multi_root_prefix(path);
     match clean.rsplit_once('.') {
-        Some((_, ext)) if !ext.is_empty() && ext.len() <= 8 => ext.to_ascii_uppercase(),
-        _ => "FILE".to_string(),
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 6 => ext.to_ascii_uppercase(),
+        _ => "ARQ".to_string(),
+    }
+}
+
+/// Strips internal multi-root numeric prefixes like `0:docs/file.md` -> `docs/file.md`.
+pub fn strip_multi_root_prefix(path: &str) -> &str {
+    if let Some((prefix, rest)) = path.split_once(':') {
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+            return rest;
+        }
+    }
+    path
+}
+
+/// Returns true for source/config files better rendered in monospace font.
+pub fn is_code_file(path: &str) -> bool {
+    let clean = strip_multi_root_prefix(path);
+    let Some((_, ext)) = clean.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "cs" | "py" | "js" | "jsx" | "ts" | "tsx" | "json" | "toml" | "yaml" | "yml"
+            | "xml" | "html" | "css" | "sh" | "bash" | "sql" | "go" | "java" | "c" | "cpp" | "h"
+            | "mjs" | "cjs" | "csproj" | "sln"
+    )
+}
+
+/// Returns a short, human-friendly folder name from an absolute path.
+pub fn friendly_folder_name(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path.to_string();
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+/// Builds a clear path label describing where a 0-result search ran.
+pub fn empty_search_location_label(folders: &[String], root_path: &str) -> String {
+    if !folders.is_empty() {
+        if folders.len() == 1 {
+            return folders[0].clone();
+        }
+        return folders.join(", ");
+    }
+    if !root_path.trim().is_empty() {
+        return root_path.trim().to_string();
+    }
+    "pastas monitoradas".to_string()
+}
+
+/// Formats byte counts using Brazilian Portuguese decimal comma conventions.
+pub fn format_file_size_pt(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        let kb = bytes as f64 / 1024.0;
+        format!("{kb:.1} KB").replace('.', ",")
+    } else {
+        let mb = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mb:.1} MB").replace('.', ",")
     }
 }
 
@@ -239,7 +451,7 @@ pub fn step_selection(current: Option<usize>, len: usize, delta: isize) -> Optio
     Some(next)
 }
 
-/// Rolling latency tracker for displaying current and p50 latency in ms.
+/// Rolling latency tracker for displaying current and p50 latency in the Settings modal.
 #[derive(Debug, Clone, Default)]
 pub struct LatencyTracker {
     samples: VecDeque<f64>,
@@ -277,11 +489,14 @@ impl LatencyTracker {
     }
 }
 
-/// Persisted local desktop preferences (API URL, preferred mode, recent queries).
+/// Persisted local desktop preferences (API URL, preferred mode, theme, recent queries).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub api_url: String,
     pub mode: SearchMode,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
     pub history: Vec<String>,
 }
 
@@ -290,6 +505,7 @@ impl Default for AppConfig {
         Self {
             api_url: DEFAULT_API_URL.to_string(),
             mode: SearchMode::Fuzzy,
+            theme: ThemeMode::Dark,
             history: Vec::new(),
         }
     }
@@ -340,18 +556,72 @@ mod tests {
 
     #[test]
     fn parses_snippet_highlights_cleanly() {
-        let spans = parse_snippet_spans("Hello **BM25F** and **Trie** search");
-        assert_eq!(spans.len(), 5);
+        let spans = parse_snippet_spans("Olá **BM25F** e **Trie**");
+        assert_eq!(spans.len(), 4);
         assert!(!spans[0].highlighted);
-        assert_eq!(spans[0].text, "Hello ");
+        assert_eq!(spans[0].text, "Olá ");
         assert!(spans[1].highlighted);
         assert_eq!(spans[1].text, "BM25F");
         assert!(!spans[2].highlighted);
-        assert_eq!(spans[2].text, " and ");
+        assert_eq!(spans[2].text, " e ");
         assert!(spans[3].highlighted);
         assert_eq!(spans[3].text, "Trie");
-        assert!(!spans[4].highlighted);
-        assert_eq!(spans[4].text, " search");
+    }
+
+    #[test]
+    fn extracts_highlight_terms_without_filters_or_exclusions() {
+        let terms = extract_highlight_terms(
+            "\"handoff\" ext:md -rascunho busca",
+            &["handoff".to_string(), "arquivo".to_string()],
+        );
+        assert!(terms.iter().any(|t| t == "handoff"));
+        assert!(terms.iter().any(|t| t == "busca"));
+        assert!(terms.iter().any(|t| t == "arquivo"));
+        assert!(!terms.iter().any(|t| t.contains("ext:")));
+        assert!(!terms.iter().any(|t| t.contains("rascunho")));
+    }
+
+    #[test]
+    fn finds_case_insensitive_utf8_highlight_ranges() {
+        let text = "Atenção: o arquivo de HANDOFF contém ação rápida.";
+        let terms = vec!["handoff".to_string(), "ação".to_string()];
+        let ranges = find_highlight_ranges(text, &terms, 10);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "HANDOFF");
+        assert_eq!(&text[ranges[1].0..ranges[1].1], "ação");
+    }
+
+    #[test]
+    fn formats_friendly_names_sizes_and_locations() {
+        assert_eq!(friendly_folder_name("/home/linux/CerebroMae"), "CerebroMae");
+        assert_eq!(friendly_folder_name("/home/linux/Notas/"), "Notas");
+        assert_eq!(format_file_size_pt(512), "512 B");
+        assert_eq!(format_file_size_pt(4300), "4,2 KB");
+        assert_eq!(format_file_size_pt(2_621_440), "2,5 MB");
+        assert_eq!(
+            empty_search_location_label(&["/home/linux/CerebroMae".to_string()], ""),
+            "/home/linux/CerebroMae"
+        );
+        assert_eq!(strip_multi_root_prefix("0:notas/plano.md"), "notas/plano.md");
+        assert!(is_code_file("src/main.rs"));
+        assert!(!is_code_file("docs/guia.md"));
+    }
+
+    #[test]
+    fn uses_portuguese_mode_labels_and_tooltips() {
+        assert_eq!(SearchMode::Exact.label(), "Exata");
+        assert_eq!(SearchMode::Fuzzy.label(), "Aproximada");
+        assert_eq!(SearchMode::Prefix.label(), "Prefixo");
+        assert!(!SearchMode::Fuzzy.tooltip().is_empty());
+    }
+
+    #[test]
+    fn loads_legacy_config_without_theme_field() {
+        let legacy = r#"{"api_url":"http://127.0.0.1:5000","mode":"fuzzy","history":["teste"]}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).expect("legacy config should parse");
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.mode, SearchMode::Fuzzy);
+        assert_eq!(parsed.history, vec!["teste"]);
     }
 
     #[test]
@@ -406,11 +676,28 @@ mod tests {
     fn extracts_extension_badge() {
         assert_eq!(file_extension_badge("src/Lexicon.Core/Search.cs"), "CS");
         assert_eq!(file_extension_badge("0:docs/README.md"), "MD");
-        assert_eq!(file_extension_badge("Makefile"), "FILE");
+        assert_eq!(file_extension_badge("Makefile"), "ARQ");
     }
 
     #[test]
-    fn deserializes_search_and_stats_payloads() {
+    fn deserializes_documents_and_search_payloads() {
+        let docs_json = r#"{
+            "schema_version": 1,
+            "total_documents": 2,
+            "documents": [
+                {
+                    "path": "notas/handoff.md",
+                    "title": "Handoff",
+                    "size_bytes": 1024,
+                    "last_modified_utc": "2026-12-25T12:00:00Z",
+                    "snippet": "Resumo do projeto"
+                }
+            ]
+        }"#;
+        let docs: DocumentsResponse = serde_json::from_str(docs_json).expect("docs json");
+        assert_eq!(docs.total_documents, 2);
+        assert_eq!(docs.documents[0].title, "Handoff");
+
         let search_json = r#"{
             "schema_version": 1,
             "query": "bm25",
@@ -429,33 +716,7 @@ mod tests {
                 }
             ]
         }"#;
-        let parsed: Result<SearchResponse, _> = serde_json::from_str(search_json);
-        assert!(parsed.is_ok());
-        if let Ok(res) = parsed {
-            assert_eq!(res.total_hits, 1);
-            assert_eq!(res.hits.len(), 1);
-        }
-
-        let stats_json = r#"{
-            "schema_version": 1,
-            "total_documents": 12,
-            "unique_terms": 450,
-            "rss_mb": 42.5,
-            "root_path": "/tmp/docs",
-            "watcher": {
-                "enabled": true,
-                "running": true,
-                "reindex_runs": 3,
-                "debounce_ms": 500,
-                "watched_folders": ["/tmp/docs"],
-                "last_latency_ms": 1.25
-            }
-        }"#;
-        let stats: Result<StatsResponse, _> = serde_json::from_str(stats_json);
-        assert!(stats.is_ok());
-        if let Ok(s) = stats {
-            assert_eq!(s.total_documents, 12);
-            assert!(s.watcher.running);
-        }
+        let res: SearchResponse = serde_json::from_str(search_json).expect("search json");
+        assert_eq!(res.total_hits, 1);
     }
 }

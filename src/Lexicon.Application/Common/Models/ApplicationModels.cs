@@ -53,3 +53,14 @@ public sealed record WatchedFoldersSnapshot(
     IReadOnlyList<string> WatchedFolders,
     bool WatcherActive,
     int ReindexRuns);
+
+public sealed record DocumentListItem(
+    string Path,
+    string Title,
+    long SizeBytes,
+    DateTimeOffset LastModifiedUtc,
+    string Snippet);
+
+public sealed record DocumentListResult(
+    int TotalDocuments,
+    IReadOnlyList<DocumentListItem> Documents);

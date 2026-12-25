@@ -12,6 +12,7 @@ using Lexicon.Application.Common.Models;
 using Lexicon.Application.Queries.Autocomplete;
 using Lexicon.Application.Queries.GetDocumentPreview;
 using Lexicon.Application.Queries.GetIndexStats;
+using Lexicon.Application.Queries.ListDocuments;
 using Lexicon.Application.Queries.SearchDocuments;
 using Lexicon.Infrastructure;
 using Lexicon.Infrastructure.Options;
@@ -326,6 +327,23 @@ api.MapPost("/index", async (ISender sender, CancellationToken ct) =>
     });
 });
 
+api.MapGet("/documents", async (HttpRequest request, ISender sender, CancellationToken ct) =>
+{
+    if (!TryReadSingleQueryParam(request, "limit", out var limitRaw) ||
+        !TryParseBoundedInt(limitRaw, defaultValue: 50, min: 1, max: 200, out var limit))
+    {
+        return BadRequest("Query parameter 'limit' must be a single integer between 1 and 200.");
+    }
+
+    var result = await sender.Send(new ListDocumentsQuery(limit), ct);
+    return Results.Ok(new
+    {
+        schema_version = 1,
+        total_documents = result.TotalDocuments,
+        documents = result.Documents
+    });
+});
+
 api.MapPost("/documents", async (DocumentPathRequest body, ISender sender, CancellationToken ct) =>
 {
     var result = await sender.Send(new IndexDocumentCommand(body.Path ?? string.Empty), ct);
@@ -428,21 +446,24 @@ static bool TryReadSingleQueryParam(HttpRequest request, string key, out string 
     return true;
 }
 
-static bool TryParseLimit(string raw, int defaultValue, out int limit)
+static bool TryParseLimit(string raw, int defaultValue, out int limit) =>
+    TryParseBoundedInt(raw, defaultValue, min: 1, max: 50, out limit);
+
+static bool TryParseBoundedInt(string raw, int defaultValue, int min, int max, out int value)
 {
     if (string.IsNullOrWhiteSpace(raw))
     {
-        limit = defaultValue;
+        value = defaultValue;
         return true;
     }
 
-    if (int.TryParse(raw, out var parsed) && parsed >= 1 && parsed <= 50)
+    if (int.TryParse(raw, out var parsed) && parsed >= min && parsed <= max)
     {
-        limit = parsed;
+        value = parsed;
         return true;
     }
 
-    limit = 0;
+    value = 0;
     return false;
 }
 

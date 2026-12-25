@@ -1,12 +1,19 @@
-use crate::client::LexiconClient;
+use crate::client::{ClientError, LexiconClient};
 use crate::models::{
-    file_extension_badge, normalize_api_url, parse_snippet_spans, step_selection, AppConfig,
-    FoldersResponse, LatencyTracker, PreviewResponse, ReindexResponse, SearchMode, SearchResponse,
-    StatsResponse, SuggestResponse,
+    empty_search_location_label, extract_highlight_terms, file_extension_badge,
+    find_highlight_ranges, format_file_size_pt, friendly_folder_name, is_code_file,
+    normalize_api_url, parse_snippet_spans, step_selection, strip_multi_root_prefix, AppConfig,
+    DocumentListItem, DocumentsResponse, FoldersResponse, LatencyTracker, PreviewResponse,
+    ReindexResponse, SearchMode, SearchResponse, StatsResponse, SuggestResponse, SuggestionItem,
+    ThemeMode,
+};
+use crate::theme::{
+    apply_theme, paint_close_icon, paint_file_icon, paint_folder_icon, paint_gear_icon,
+    paint_search_icon, paint_sidebar_icon, Palette,
 };
 use eframe::egui::{
-    self, Color32, FontId, Key, Margin, RichText, CornerRadius, ScrollArea, Stroke, TextFormat,
-    TextStyle,
+    self, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, TextFormat,
 };
 use std::path::Path;
 use std::process::Command;
@@ -15,40 +22,33 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DEBOUNCE_MS: u64 = 120;
-const STATS_REFRESH_SECS: u64 = 5;
-
-// Palette: refined dark slate + crisp indigo/emerald accents
-const BG_APP: Color32 = Color32::from_rgb(15, 18, 25);
-const BG_PANEL: Color32 = Color32::from_rgb(20, 24, 34);
-const BG_CARD: Color32 = Color32::from_rgb(26, 31, 44);
-const BG_CARD_SELECTED: Color32 = Color32::from_rgb(33, 44, 68);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(45, 53, 72);
-const ACCENT: Color32 = Color32::from_rgb(99, 132, 255);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(43, 58, 102);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 237, 247);
-const TEXT_MUTED: Color32 = Color32::from_rgb(142, 154, 178);
-const STATUS_OK: Color32 = Color32::from_rgb(52, 211, 153);
-const STATUS_WARN: Color32 = Color32::from_rgb(251, 191, 36);
-const STATUS_ERR: Color32 = Color32::from_rgb(248, 113, 113);
-const HIGHLIGHT_BG: Color32 = Color32::from_rgb(76, 61, 20);
-const HIGHLIGHT_FG: Color32 = Color32::from_rgb(253, 224, 71);
+const STATS_REFRESH_SECS: u64 = 6;
+const RECENT_DOCS_LIMIT: usize = 60;
+const MAX_PREVIEW_HIGHLIGHTS: usize = 300;
 
 enum WorkerEvent {
     Search {
         req_id: u64,
-        result: Result<SearchResponse, String>,
+        result: Result<SearchResponse, ClientError>,
     },
     Suggest {
         req_id: u64,
-        result: Result<SuggestResponse, String>,
+        result: Result<SuggestResponse, ClientError>,
     },
-    Stats(Result<StatsResponse, String>),
+    Documents(Result<DocumentsResponse, ClientError>),
+    Stats(Result<StatsResponse, ClientError>),
     Preview {
         path: String,
-        result: Result<PreviewResponse, String>,
+        result: Result<PreviewResponse, ClientError>,
     },
-    Reindex(Result<ReindexResponse, String>),
-    FoldersUpdated(Result<FoldersResponse, String>),
+    Reindex(Result<ReindexResponse, ClientError>),
+    FoldersUpdated(Result<FoldersResponse, ClientError>),
+}
+
+#[derive(Clone, Copy)]
+enum ToastKind {
+    Success,
+    Error,
 }
 
 pub struct LexiconDesktopApp {
@@ -60,18 +60,25 @@ pub struct LexiconDesktopApp {
     api_url_input: String,
     api_online: bool,
     last_stats_poll: Instant,
+    docs_loaded_once: bool,
+    docs_endpoint_missing: bool,
 
     query: String,
+    active_search_terms: Vec<String>,
     focus_search_next: bool,
     debounce_deadline: Option<Instant>,
     search_req_id: u64,
     suggest_req_id: u64,
     searching: bool,
+    loading_docs: bool,
     reindexing: bool,
     loading_preview: bool,
 
+    indexed_docs: Vec<DocumentListItem>,
+    selected_doc: Option<usize>,
+
     search_result: Option<SearchResponse>,
-    suggestions: Vec<crate::models::SuggestionItem>,
+    suggestions: Vec<SuggestionItem>,
     show_suggestions: bool,
     selected_suggestion: Option<usize>,
     selected_hit: Option<usize>,
@@ -83,20 +90,24 @@ pub struct LexiconDesktopApp {
     preview_error: Option<String>,
     last_error: Option<String>,
 
-    toast: Option<(String, Instant)>,
+    toast: Option<(String, ToastKind, Instant)>,
 
+    adding_folder: bool,
     new_folder_input: String,
+    focus_folder_next: bool,
     editable_folders: Vec<String>,
     folders_dirty: bool,
+
     show_sidebar: bool,
+    show_settings: bool,
 }
 
 impl LexiconDesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_theme(&cc.egui_ctx);
+        let config = AppConfig::load();
+        apply_theme(&cc.egui_ctx, config.theme);
 
         let (tx, rx) = mpsc::channel();
-        let config = AppConfig::load();
         let api_url_input = config.api_url.clone();
         let client = LexiconClient::new();
 
@@ -108,14 +119,20 @@ impl LexiconDesktopApp {
             api_url_input,
             api_online: false,
             last_stats_poll: Instant::now() - Duration::from_secs(STATS_REFRESH_SECS),
+            docs_loaded_once: false,
+            docs_endpoint_missing: false,
             query: String::new(),
+            active_search_terms: Vec::new(),
             focus_search_next: true,
             debounce_deadline: None,
             search_req_id: 0,
             suggest_req_id: 0,
             searching: false,
+            loading_docs: false,
             reindexing: false,
             loading_preview: false,
+            indexed_docs: Vec::new(),
+            selected_doc: None,
             search_result: None,
             suggestions: Vec::new(),
             show_suggestions: false,
@@ -127,27 +144,49 @@ impl LexiconDesktopApp {
             preview_error: None,
             last_error: None,
             toast: None,
+            adding_folder: false,
             new_folder_input: String::new(),
+            focus_folder_next: false,
             editable_folders: Vec::new(),
             folders_dirty: false,
             show_sidebar: true,
+            show_settings: false,
         };
 
         app.spawn_stats(&cc.egui_ctx);
+        app.spawn_documents(&cc.egui_ctx);
         app
+    }
+
+    fn palette(&self) -> Palette {
+        Palette::for_mode(self.config.theme)
     }
 
     fn base_url(&self) -> String {
         normalize_api_url(&self.config.api_url)
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    fn show_toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.toast = Some((msg.into(), kind, Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.active_search_terms.clear();
+        self.debounce_deadline = None;
+        self.search_result = None;
+        self.suggestions.clear();
+        self.show_suggestions = false;
+        self.selected_suggestion = None;
+        self.selected_hit = None;
+        self.searching = false;
+        self.focus_search_next = true;
     }
 
     fn schedule_search(&mut self) {
         let trimmed = self.query.trim();
         if trimmed.is_empty() {
+            self.active_search_terms.clear();
             self.debounce_deadline = None;
             self.search_result = None;
             self.suggestions.clear();
@@ -163,6 +202,7 @@ impl LexiconDesktopApp {
     fn trigger_search_now(&mut self, ctx: &egui::Context, save_history: bool) {
         let trimmed = self.query.trim().to_string();
         if trimmed.is_empty() {
+            self.clear_search();
             return;
         }
 
@@ -174,6 +214,7 @@ impl LexiconDesktopApp {
         self.debounce_deadline = None;
         self.searching = true;
         self.last_error = None;
+        self.active_search_terms = extract_highlight_terms(&trimmed, &[]);
         self.search_req_id = self.search_req_id.wrapping_add(1);
         self.suggest_req_id = self.suggest_req_id.wrapping_add(1);
 
@@ -187,7 +228,7 @@ impl LexiconDesktopApp {
         let ctx_s = ctx.clone();
         let q_s = trimmed.clone();
         thread::spawn(move || {
-            let result = client_s.search(&base_url, &q_s, mode, 25);
+            let result = client_s.search(&base_url, &q_s, mode, 30);
             let _ = tx_s.send(WorkerEvent::Search {
                 req_id: search_id,
                 result,
@@ -211,6 +252,22 @@ impl LexiconDesktopApp {
                 result,
             });
             ctx_t.request_repaint();
+        });
+    }
+
+    fn spawn_documents(&mut self, ctx: &egui::Context) {
+        if self.loading_docs {
+            return;
+        }
+        self.loading_docs = true;
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        let base_url = self.base_url();
+        thread::spawn(move || {
+            let result = client.list_documents(&base_url, RECENT_DOCS_LIMIT);
+            let _ = tx.send(WorkerEvent::Documents(result));
+            ctx_c.request_repaint();
         });
     }
 
@@ -284,9 +341,13 @@ impl LexiconDesktopApp {
                             self.latency.record(res.latency_ms);
                             self.selected_hit = if res.hits.is_empty() { None } else { Some(0) };
                             if let Some(first) = res.hits.first() {
+                                self.active_search_terms =
+                                    extract_highlight_terms(&res.query, &first.matched_terms);
                                 let p = first.path.clone();
                                 self.spawn_preview(ctx, p);
                             } else {
+                                self.active_search_terms =
+                                    extract_highlight_terms(&res.query, &[]);
                                 self.preview = None;
                                 self.preview_error = None;
                             }
@@ -294,8 +355,10 @@ impl LexiconDesktopApp {
                             self.last_error = None;
                         }
                         Err(err) => {
-                            self.api_online = false;
-                            self.last_error = Some(err);
+                            if matches!(err, ClientError::Connection(_)) {
+                                self.api_online = false;
+                            }
+                            self.last_error = Some(err.friendly_message());
                         }
                     }
                 }
@@ -305,12 +368,40 @@ impl LexiconDesktopApp {
                     }
                     if let Ok(res) = result {
                         self.suggestions = res.suggestions;
-                        self.show_suggestions = !self.suggestions.is_empty() && !self.query.trim().is_empty();
+                        self.show_suggestions =
+                            !self.suggestions.is_empty() && !self.query.trim().is_empty();
                         self.selected_suggestion = None;
+                    }
+                }
+                WorkerEvent::Documents(result) => {
+                    self.loading_docs = false;
+                    self.docs_loaded_once = true;
+                    match result {
+                        Ok(res) => {
+                            self.api_online = true;
+                            self.docs_endpoint_missing = false;
+                            self.indexed_docs = res.documents;
+                            if self.search_result.is_none() && self.preview.is_none() {
+                                if let Some(first) = self.indexed_docs.first() {
+                                    self.selected_doc = Some(0);
+                                    let p = first.path.clone();
+                                    self.spawn_preview(ctx, p);
+                                }
+                            }
+                        }
+                        Err(ClientError::NotFound(_)) => {
+                            self.docs_endpoint_missing = true;
+                            self.indexed_docs.clear();
+                        }
+                        Err(ClientError::Connection(_)) => {
+                            self.api_online = false;
+                        }
+                        Err(_) => {}
                     }
                 }
                 WorkerEvent::Stats(result) => match result {
                     Ok(stats) => {
+                        let was_offline = !self.api_online;
                         self.api_online = true;
                         if !self.folders_dirty {
                             if !stats.watcher.watched_folders.is_empty() {
@@ -319,12 +410,17 @@ impl LexiconDesktopApp {
                                 self.editable_folders = vec![stats.root_path.clone()];
                             }
                         }
+                        let count_changed = stats.total_documents != self.stats.total_documents;
                         self.stats = stats;
+                        if was_offline || (count_changed && !self.loading_docs) {
+                            self.last_error = None;
+                            self.spawn_documents(ctx);
+                        }
                     }
                     Err(err) => {
                         self.api_online = false;
-                        if self.last_error.is_none() {
-                            self.last_error = Some(err);
+                        if self.last_error.is_none() && self.query.trim().is_empty() {
+                            self.last_error = Some(err.friendly_message());
                         }
                     }
                 },
@@ -337,7 +433,11 @@ impl LexiconDesktopApp {
                         }
                         Err(err) => {
                             self.preview = None;
-                            self.preview_error = Some(format!("Preview unavailable for '{path}': {err}"));
+                            let clean = strip_multi_root_prefix(&path);
+                            self.preview_error = Some(format!(
+                                "Não foi possível abrir a visualização de \"{clean}\": {}",
+                                err.friendly_message()
+                            ));
                         }
                     }
                 }
@@ -346,18 +446,23 @@ impl LexiconDesktopApp {
                     match result {
                         Ok(rep) => {
                             self.api_online = true;
-                            self.show_toast(format!(
-                                "Reindexed: +{} ~{} -{} ({} docs, {:.1} ms)",
-                                rep.added, rep.updated, rep.removed, rep.total_documents, rep.elapsed_ms
-                            ));
+                            self.show_toast(
+                                format!(
+                                    "Índice atualizado: {} arquivos prontos para busca.",
+                                    rep.total_documents
+                                ),
+                                ToastKind::Success,
+                            );
                             self.spawn_stats(ctx);
+                            self.spawn_documents(ctx);
                             if !self.query.trim().is_empty() {
                                 self.trigger_search_now(ctx, false);
                             }
                         }
                         Err(err) => {
-                            self.last_error = Some(err.clone());
-                            self.show_toast(format!("Reindex failed: {err}"));
+                            let msg = err.friendly_message();
+                            self.last_error = Some(msg.clone());
+                            self.show_toast(format!("Falha ao atualizar índice: {msg}"), ToastKind::Error);
                         }
                     }
                 }
@@ -365,15 +470,23 @@ impl LexiconDesktopApp {
                     Ok(res) => {
                         self.folders_dirty = false;
                         self.editable_folders = res.watched_folders;
-                        self.show_toast("Watched folders updated and reindexed.");
+                        self.show_toast(
+                            "Pastas monitoradas atualizadas com sucesso.",
+                            ToastKind::Success,
+                        );
                         self.spawn_stats(ctx);
+                        self.spawn_documents(ctx);
                         if !self.query.trim().is_empty() {
                             self.trigger_search_now(ctx, false);
                         }
                     }
                     Err(err) => {
-                        self.last_error = Some(err.clone());
-                        self.show_toast(format!("Folder update rejected: {err}"));
+                        let msg = err.friendly_message();
+                        self.last_error = Some(msg.clone());
+                        self.show_toast(
+                            format!("Não foi possível aplicar as pastas: {msg}"),
+                            ToastKind::Error,
+                        );
                     }
                 },
             }
@@ -406,12 +519,28 @@ impl LexiconDesktopApp {
         }
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_settings {
+                self.show_settings = false;
+                return;
+            }
+            if self.adding_folder {
+                self.adding_folder = false;
+                self.new_folder_input.clear();
+                return;
+            }
             if self.show_suggestions {
                 self.show_suggestions = false;
                 self.selected_suggestion = None;
-            } else {
-                self.selected_hit = None;
+                return;
             }
+            if !self.query.is_empty() {
+                self.clear_search();
+                return;
+            }
+        }
+
+        if self.show_settings {
+            return;
         }
 
         let down = ctx.input(|i| i.key_pressed(Key::ArrowDown));
@@ -434,26 +563,43 @@ impl LexiconDesktopApp {
                     }
                 }
             }
-        } else if let Some(res) = self.search_result.as_ref() {
-            if !res.hits.is_empty() {
+            return;
+        }
+
+        if let Some(res) = self.search_result.as_ref() {
+            if !res.hits.is_empty() && (down || up || enter) {
                 let len = res.hits.len();
-                let mut preview_to_load: Option<String> = None;
+                let mut to_preview: Option<(String, Vec<String>, String)> = None;
                 if down {
                     self.selected_hit = step_selection(self.selected_hit, len, 1);
-                    if let Some(idx) = self.selected_hit {
-                        preview_to_load = res.hits.get(idx).map(|h| h.path.clone());
-                    }
                 } else if up {
                     self.selected_hit = step_selection(self.selected_hit, len, -1);
-                    if let Some(idx) = self.selected_hit {
-                        preview_to_load = res.hits.get(idx).map(|h| h.path.clone());
-                    }
-                } else if enter {
-                    if let Some(idx) = self.selected_hit {
-                        preview_to_load = res.hits.get(idx).map(|h| h.path.clone());
+                }
+                if let Some(idx) = self.selected_hit {
+                    if let Some(hit) = res.hits.get(idx) {
+                        to_preview = Some((
+                            hit.path.clone(),
+                            hit.matched_terms.clone(),
+                            res.query.clone(),
+                        ));
                     }
                 }
-                if let Some(path) = preview_to_load {
+                if let Some((path, matched, q)) = to_preview {
+                    self.active_search_terms = extract_highlight_terms(&q, &matched);
+                    self.spawn_preview(ctx, path);
+                }
+            }
+        } else if self.query.trim().is_empty() && !self.indexed_docs.is_empty() && (down || up) {
+            let len = self.indexed_docs.len();
+            if down {
+                self.selected_doc = step_selection(self.selected_doc, len, 1);
+            } else if up {
+                self.selected_doc = step_selection(self.selected_doc, len, -1);
+            }
+            if let Some(idx) = self.selected_doc {
+                if let Some(doc) = self.indexed_docs.get(idx) {
+                    let path = doc.path.clone();
+                    self.active_search_terms.clear();
                     self.spawn_preview(ctx, path);
                 }
             }
@@ -463,10 +609,16 @@ impl LexiconDesktopApp {
     fn copy_to_clipboard(&mut self, text: &str) {
         match arboard::Clipboard::new() {
             Ok(mut clip) => match clip.set_text(text.to_string()) {
-                Ok(()) => self.show_toast("Path copied to clipboard."),
-                Err(e) => self.show_toast(format!("Clipboard error: {e}")),
+                Ok(()) => self.show_toast("Caminho copiado!", ToastKind::Success),
+                Err(_) => self.show_toast(
+                    "Não foi possível copiar para a área de transferência.",
+                    ToastKind::Error,
+                ),
             },
-            Err(e) => self.show_toast(format!("Clipboard unavailable: {e}")),
+            Err(_) => self.show_toast(
+                "Área de transferência indisponível neste ambiente.",
+                ToastKind::Error,
+            ),
         }
     }
 
@@ -487,9 +639,1573 @@ impl LexiconDesktopApp {
         };
 
         match result {
-            Ok(_) => self.show_toast(format!("Opened {}", target.display())),
-            Err(e) => self.show_toast(format!("Could not open directory: {e}")),
+            Ok(_) => self.show_toast(
+                format!("Pasta aberta: {}", friendly_folder_name(&target.display().to_string())),
+                ToastKind::Success,
+            ),
+            Err(_) => self.show_toast(
+                "Não foi possível abrir a pasta no gerenciador de arquivos.",
+                ToastKind::Error,
+            ),
         }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        if self.config.theme != mode {
+            self.config.theme = mode;
+            self.config.save();
+            apply_theme(ctx, mode);
+        }
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context, p: Palette) {
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(p.bg_panel)
+                    .inner_margin(Margin::symmetric(20, 14))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                // Row 1: Brand + centered Spotlight search bar + status badge & Settings button
+                ui.horizontal(|ui| {
+                    // Sidebar toggle
+                    let (toggle_rect, toggle_resp) =
+                        ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+                    let toggle_fill = if toggle_resp.hovered() {
+                        p.bg_card_hover
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(toggle_rect, CornerRadius::same(8), toggle_fill);
+                    paint_sidebar_icon(
+                        ui.painter(),
+                        toggle_rect.shrink(7.0),
+                        if self.show_sidebar {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                    if toggle_resp
+                        .on_hover_text(if self.show_sidebar {
+                            "Ocultar painel lateral"
+                        } else {
+                            "Mostrar painel lateral"
+                        })
+                        .clicked()
+                    {
+                        self.show_sidebar = !self.show_sidebar;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Lexicon")
+                            .size(20.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+
+                    // Compute centered search box width leaving room for right controls.
+                    let right_controls_w = 248.0;
+                    let avail = ui.available_width();
+                    let search_w = (avail - right_controls_w).clamp(240.0, 620.0);
+                    let side_pad = ((avail - right_controls_w - search_w) * 0.5).max(8.0);
+                    ui.add_space(side_pad);
+
+                    // Rounded Spotlight-style search container
+                    egui::Frame::default()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.5_f32, p.border_strong))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(search_w - 24.0);
+                            ui.horizontal(|ui| {
+                                let (icon_rect, _) =
+                                    ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+                                paint_search_icon(
+                                    ui.painter(),
+                                    icon_rect.center(),
+                                    7.5,
+                                    p.text_muted,
+                                );
+
+                                let input_w =
+                                    (ui.available_width() - if self.query.is_empty() { 4.0 } else { 28.0 })
+                                        .max(100.0);
+                                let edit = egui::TextEdit::singleline(&mut self.query)
+                                    .frame(false)
+                                    .font(FontId::proportional(16.0))
+                                    .text_color(p.text_primary)
+                                    .hint_text(
+                                        RichText::new("Buscar nos seus arquivos e notas...")
+                                            .size(15.5)
+                                            .color(p.text_muted),
+                                    )
+                                    .desired_width(input_w);
+                                let response = ui.add(edit);
+
+                                if self.focus_search_next {
+                                    response.request_focus();
+                                    self.focus_search_next = false;
+                                }
+                                if response.changed() {
+                                    self.schedule_search();
+                                }
+                                if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    self.trigger_search_now(ctx, true);
+                                }
+
+                                if !self.query.is_empty() {
+                                    let (clr_rect, clr_resp) =
+                                        ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                                    if clr_resp.hovered() {
+                                        ui.painter().circle_filled(
+                                            clr_rect.center(),
+                                            10.0,
+                                            p.bg_subtle,
+                                        );
+                                    }
+                                    paint_close_icon(
+                                        ui.painter(),
+                                        clr_rect.center(),
+                                        4.8,
+                                        p.text_muted,
+                                    );
+                                    if clr_resp.on_hover_text("Limpar busca").clicked() {
+                                        self.clear_search();
+                                    }
+                                }
+                            });
+                        });
+
+                    // Right-aligned status badge + Settings button
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let gear_btn_resp = {
+                            let fill = if self.show_settings {
+                                p.accent_soft
+                            } else {
+                                p.bg_card
+                            };
+                            let stroke_col = if self.show_settings {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            };
+                            let btn = egui::Frame::default()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, stroke_col))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(11, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            vec2(16.0, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_gear_icon(
+                                            ui.painter(),
+                                            r.center(),
+                                            7.2,
+                                            if self.show_settings {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            },
+                                        );
+                                        ui.label(
+                                            RichText::new("Ajustes")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            btn
+                        };
+                        if gear_btn_resp
+                            .on_hover_text("Abrir configurações, tema e detalhes técnicos")
+                            .clicked()
+                        {
+                            self.show_settings = !self.show_settings;
+                        }
+
+                        ui.add_space(6.0);
+
+                        let (dot_fg, badge_bg, status_label) = if self.api_online {
+                            (p.status_ok_fg, p.status_ok_bg, "Conectado")
+                        } else {
+                            (p.status_err_fg, p.status_err_bg, "Desconectado")
+                        };
+                        egui::Frame::default()
+                            .fill(badge_bg)
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) =
+                                        ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_rect.center(), 4.0, dot_fg);
+                                    ui.label(
+                                        RichText::new(status_label)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(dot_fg),
+                                    );
+                                });
+                            });
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Row 2: Generous centered search mode pills + tooltips
+                ui.horizontal(|ui| {
+                    let pills_w = 340.0;
+                    let pad = ((ui.available_width() - pills_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+
+                    for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Prefix] {
+                        let selected = self.config.mode == mode;
+                        let fill = if selected {
+                            p.accent_solid
+                        } else {
+                            p.bg_subtle
+                        };
+                        let fg = if selected {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        };
+                        let stroke = Stroke::new(
+                            1.0_f32,
+                            if selected {
+                                p.accent_solid
+                            } else {
+                                p.border_subtle
+                            },
+                        );
+
+                        let btn = egui::Button::new(
+                            RichText::new(mode.label())
+                                .size(13.0)
+                                .strong()
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(18))
+                        .min_size(vec2(98.0, 31.0));
+
+                        if ui
+                            .add(btn)
+                            .on_hover_text(mode.tooltip())
+                            .clicked()
+                            && self.config.mode != mode
+                        {
+                            self.config.mode = mode;
+                            self.config.save();
+                            if !self.query.trim().is_empty() {
+                                self.trigger_search_now(ctx, false);
+                            }
+                        }
+                    }
+
+                    if self.searching {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Buscando...")
+                                .size(12.5)
+                                .color(p.accent),
+                        );
+                    }
+                });
+
+                // Row 3: Live autocomplete suggestion chips
+                if self.show_suggestions && !self.suggestions.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Sugestões:")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        let list = self.suggestions.clone();
+                        for (idx, item) in list.iter().enumerate() {
+                            let is_sel = self.selected_suggestion == Some(idx);
+                            let chip = egui::Button::new(
+                                RichText::new(&item.term)
+                                    .size(12.5)
+                                    .color(if is_sel {
+                                        p.accent_text
+                                    } else {
+                                        p.text_primary
+                                    }),
+                            )
+                            .fill(if is_sel { p.accent_solid } else { p.bg_card })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_sel {
+                                    p.accent_solid
+                                } else {
+                                    p.border_subtle
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(14));
+                            if ui.add(chip).clicked() {
+                                self.apply_suggestion(ctx, &item.term);
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
+    fn render_footer(&self, ctx: &egui::Context, p: Palette) {
+        egui::TopBottomPanel::bottom("footer_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(p.bg_panel)
+                    .inner_margin(Margin::symmetric(20, 8))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let count_text = if !self.api_online {
+                        "Aguardando conexão com o servidor".to_string()
+                    } else if self.stats.total_documents == 1 {
+                        "1 arquivo pronto para busca".to_string()
+                    } else {
+                        format!(
+                            "{} arquivos prontos para busca",
+                            self.stats.total_documents
+                        )
+                    };
+                    ui.label(RichText::new(count_text).size(12.5).color(p.text_muted));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some((msg, kind, _)) = &self.toast {
+                            let color = match kind {
+                                ToastKind::Success => p.status_ok_fg,
+                                ToastKind::Error => p.status_err_fg,
+                            };
+                            ui.label(RichText::new(msg).size(12.5).strong().color(color));
+                        } else {
+                            ui.label(
+                                RichText::new("Setas para navegar  •  Enter para buscar  •  Ctrl+K para focar  •  Esc para limpar")
+                                    .size(12.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_sidebar(&mut self, ctx: &egui::Context, p: Palette) {
+        if !self.show_sidebar {
+            return;
+        }
+
+        egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(256.0)
+            .min_width(220.0)
+            .max_width(340.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(p.bg_panel)
+                    .inner_margin(Margin::same(16))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ScrollArea::vertical().show(ui, |ui| {
+                    // Section 1: Pastas monitoradas
+                    ui.label(
+                        RichText::new("Pastas monitoradas")
+                            .size(13.5)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+
+                    if self.editable_folders.is_empty() {
+                        ui.label(
+                            RichText::new("Nenhuma pasta configurada ainda.")
+                                .size(13.0)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, folder) in self.editable_folders.iter().enumerate() {
+                            let friendly = friendly_folder_name(folder);
+                            egui::Frame::default()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            vec2(16.0, 16.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_folder_icon(ui.painter(), r, p.accent);
+                                        ui.label(
+                                            RichText::new(&friendly)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .on_hover_text(folder);
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let (xr, xresp) = ui.allocate_exact_size(
+                                                    vec2(20.0, 20.0),
+                                                    Sense::click(),
+                                                );
+                                                if xresp.hovered() {
+                                                    ui.painter().circle_filled(
+                                                        xr.center(),
+                                                        9.0,
+                                                        p.status_err_bg,
+                                                    );
+                                                }
+                                                paint_close_icon(
+                                                    ui.painter(),
+                                                    xr.center(),
+                                                    4.0,
+                                                    if xresp.hovered() {
+                                                        p.status_err_fg
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                );
+                                                if xresp.on_hover_text("Remover pasta").clicked() {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.editable_folders.remove(idx);
+                            self.folders_dirty = true;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+
+                    if self.adding_folder {
+                        egui::Frame::default()
+                            .fill(p.bg_subtle)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let edit = egui::TextEdit::singleline(&mut self.new_folder_input)
+                                    .hint_text("Ex.: /home/linux/Documentos")
+                                    .desired_width(ui.available_width());
+                                let resp = ui.add(edit);
+                                if self.focus_folder_next {
+                                    resp.request_focus();
+                                    self.focus_folder_next = false;
+                                }
+                                let submitted = resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter));
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Adicionar")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(p.accent_text),
+                                            )
+                                            .fill(p.accent_solid)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                        || submitted
+                                    {
+                                        let candidate = self.new_folder_input.trim().to_string();
+                                        if !candidate.is_empty()
+                                            && !self.editable_folders.contains(&candidate)
+                                        {
+                                            self.editable_folders.push(candidate);
+                                            self.new_folder_input.clear();
+                                            self.folders_dirty = true;
+                                            self.adding_folder = false;
+                                        }
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Cancelar")
+                                                    .size(13.0)
+                                                    .color(p.text_secondary),
+                                            )
+                                            .fill(p.bg_card)
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.adding_folder = false;
+                                        self.new_folder_input.clear();
+                                    }
+                                });
+                            });
+                    } else if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+ Adicionar pasta")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .fill(p.bg_card)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(ui.available_width(), 34.0)),
+                        )
+                        .clicked()
+                    {
+                        self.adding_folder = true;
+                        self.focus_folder_next = true;
+                    }
+
+                    if self.folders_dirty {
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Aplicar alterações")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.accent_text),
+                                )
+                                .fill(p.accent_solid)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(ui.available_width(), 34.0)),
+                            )
+                            .clicked()
+                        {
+                            self.spawn_update_folders(ctx);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    let reindex_label = if self.reindexing {
+                        "Atualizando índice..."
+                    } else {
+                        "Atualizar índice"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.reindexing,
+                            egui::Button::new(
+                                RichText::new(reindex_label)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.accent),
+                            )
+                            .fill(p.accent_soft)
+                            .stroke(Stroke::new(1.0_f32, p.accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(ui.available_width(), 36.0)),
+                        )
+                        .on_hover_text("Procurar arquivos novos ou alterados nas pastas monitoradas")
+                        .clicked()
+                    {
+                        self.spawn_reindex(ctx);
+                    }
+
+                    ui.add_space(22.0);
+                    ui.separator();
+                    ui.add_space(14.0);
+
+                    // Section 2: Buscas recentes
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Buscas recentes")
+                                .size(13.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !self.config.history.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Limpar")
+                                                .size(12.0)
+                                                .color(p.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                            {
+                                self.config.history.clear();
+                                self.config.save();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    if self.config.history.is_empty() {
+                        ui.label(
+                            RichText::new("Suas últimas buscas aparecerão aqui.")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let hist = self.config.history.clone();
+                        for item in hist {
+                            let btn = egui::Button::new(
+                                RichText::new(&item).size(13.0).color(p.text_primary),
+                            )
+                            .fill(p.bg_card)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(ui.available_width(), 32.0));
+                            let resp = ui.add(btn);
+                            if resp.clicked() {
+                                self.query = item;
+                                self.trigger_search_now(ctx, false);
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_preview_panel(&mut self, ctx: &egui::Context, p: Palette) {
+        egui::SidePanel::right("preview_panel")
+            .resizable(true)
+            .default_width(470.0)
+            .min_width(300.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(p.bg_panel)
+                    .inner_margin(Margin::same(18))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Leitura rápida")
+                            .size(13.0)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    if self.loading_preview {
+                        ui.label(
+                            RichText::new("Carregando...")
+                                .size(12.5)
+                                .color(p.accent),
+                        );
+                    }
+                });
+                ui.add_space(10.0);
+
+                if let Some(prev) = self.preview.clone() {
+                    let display_path = if prev.full_path.is_empty() {
+                        strip_multi_root_prefix(&prev.path).to_string()
+                    } else {
+                        prev.full_path.clone()
+                    };
+                    let badge = file_extension_badge(&prev.path);
+                    let code_mode = is_code_file(&prev.path);
+                    let highlight_ranges = if self.active_search_terms.is_empty() {
+                        Vec::new()
+                    } else {
+                        find_highlight_ranges(
+                            &prev.content,
+                            &self.active_search_terms,
+                            MAX_PREVIEW_HIGHLIGHTS,
+                        )
+                    };
+
+                    // Header card
+                    egui::Frame::default()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                render_ext_badge(ui, &badge, p);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&prev.title)
+                                            .size(18.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&display_path)
+                                        .size(12.5)
+                                        .color(p.text_muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                            ui.add_space(6.0);
+
+                            let mut meta = format!(
+                                "{} linhas  •  {}",
+                                prev.total_lines,
+                                format_file_size_pt(prev.size_bytes)
+                            );
+                            if prev.truncated {
+                                meta.push_str("  •  visualização parcial");
+                            }
+                            if !highlight_ranges.is_empty() {
+                                let label = if highlight_ranges.len() == 1 {
+                                    "  •  1 destaque".to_string()
+                                } else {
+                                    format!("  •  {} destaques", highlight_ranges.len())
+                                };
+                                meta.push_str(&label);
+                            }
+                            ui.label(RichText::new(meta).size(12.5).color(p.text_secondary));
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Copiar caminho")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.bg_subtle)
+                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(126.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.copy_to_clipboard(&display_path);
+                                }
+                                if !prev.full_path.is_empty()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Abrir pasta")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(p.accent),
+                                            )
+                                            .fill(p.accent_soft)
+                                            .stroke(Stroke::new(1.0_f32, p.accent))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(vec2(110.0, 32.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    self.open_parent_directory(&prev.full_path);
+                                }
+                            });
+                        });
+
+                    ui.add_space(12.0);
+
+                    // Comfortable reading pane with smooth vertical scroll & term highlighting
+                    egui::Frame::default()
+                        .fill(p.bg_input)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt(("preview_scroll", prev.path.as_str()))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let font = if code_mode {
+                                        FontId::monospace(13.5)
+                                    } else {
+                                        FontId::proportional(14.5)
+                                    };
+                                    let line_height = if code_mode { 20.5 } else { 22.5 };
+                                    render_preview_content(
+                                        ui,
+                                        &prev.content,
+                                        &highlight_ranges,
+                                        font,
+                                        line_height,
+                                        p,
+                                    );
+                                });
+                        });
+                } else if let Some(err) = &self.preview_error {
+                    egui::Frame::default()
+                        .fill(p.status_err_bg)
+                        .stroke(Stroke::new(1.0_f32, p.status_err_fg))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(err)
+                                    .size(13.5)
+                                    .color(p.status_err_fg),
+                            );
+                        });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(110.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(40.0, 46.0), Sense::hover());
+                        paint_file_icon(ui.painter(), r, p.text_muted);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Selecione um arquivo")
+                                .size(16.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Clique em qualquer item da lista para ler o conteúdo aqui com conforto.")
+                                .size(13.5)
+                                .color(p.text_muted),
+                        );
+                    });
+                }
+            });
+    }
+
+    fn render_central_panel(&mut self, ctx: &egui::Context, p: Palette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(p.bg_app).inner_margin(Margin::same(20)))
+            .show(ctx, |ui| {
+                // Friendly connection / request error banner when online actions fail
+                if let Some(err) = self.last_error.clone() {
+                    let mut retry_clicked = false;
+                    egui::Frame::default()
+                        .fill(p.status_err_bg)
+                        .stroke(Stroke::new(1.0_f32, p.status_err_fg))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&err)
+                                        .size(13.5)
+                                        .color(p.status_err_fg),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Tentar novamente")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.status_err_fg),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::new(1.0_f32, p.status_err_fg))
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        retry_clicked = true;
+                                    }
+                                });
+                            });
+                        });
+                    if retry_clicked {
+                        self.last_error = None;
+                        self.spawn_stats(ctx);
+                        self.spawn_documents(ctx);
+                        if !self.query.trim().is_empty() {
+                            self.trigger_search_now(ctx, false);
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+
+                if let Some(res) = self.search_result.clone() {
+                    self.render_search_results(ctx, ui, p, &res);
+                } else {
+                    self.render_indexed_documents(ctx, ui, p);
+                }
+            });
+    }
+
+    fn render_search_results(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: Palette,
+        res: &SearchResponse,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let count_label = match res.total_hits {
+                0 => "Nenhum resultado".to_string(),
+                1 => "1 resultado encontrado".to_string(),
+                n => format!("{n} resultados encontrados"),
+            };
+            ui.label(
+                RichText::new(count_label)
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+
+            if let Some(dym) = &res.did_you_mean {
+                ui.add_space(6.0);
+                ui.label(RichText::new("•").size(13.0).color(p.text_muted));
+                ui.label(
+                    RichText::new("Você quis dizer:")
+                        .size(13.0)
+                        .color(p.text_muted),
+                );
+                if ui
+                    .link(RichText::new(dym).size(13.0).strong().color(p.accent))
+                    .clicked()
+                {
+                    self.query = dym.clone();
+                    self.trigger_search_now(ctx, true);
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        if res.hits.is_empty() {
+            let location = empty_search_location_label(
+                &self.stats.watcher.watched_folders,
+                &self.stats.root_path,
+            );
+            ui.add_space(28.0);
+            egui::Frame::default()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                        paint_search_icon(ui.painter(), r.center(), 14.0, p.text_muted);
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Nada encontrado para '{}' em {}",
+                                res.query.trim(),
+                                location
+                            ))
+                            .size(17.5)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Tente verificar a ortografia, usar palavras mais curtas ou mudar o modo de busca.",
+                            )
+                            .size(14.0)
+                            .color(p.text_secondary),
+                        );
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            let btn_pair_w = 340.0;
+                            let pad = ((ui.available_width() - btn_pair_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tentar busca aproximada")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.accent_text),
+                                    )
+                                    .fill(p.accent_solid)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(196.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                self.config.mode = SearchMode::Fuzzy;
+                                self.config.save();
+                                self.trigger_search_now(ctx, false);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Limpar busca")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .fill(p.bg_subtle)
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(126.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                self.clear_search();
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        ScrollArea::vertical()
+            .id_salt("search_results_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (idx, hit) in res.hits.iter().enumerate() {
+                    let selected = self.selected_hit == Some(idx);
+                    let badge = file_extension_badge(&hit.path);
+                    let display_path = strip_multi_root_prefix(&hit.path);
+
+                    let fill = if selected {
+                        p.bg_card_selected
+                    } else {
+                        p.bg_card
+                    };
+                    let stroke = Stroke::new(
+                        if selected { 1.5_f32 } else { 1.0_f32 },
+                        if selected { p.accent } else { p.border_subtle },
+                    );
+
+                    let resp = egui::Frame::default()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::same(15))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                render_ext_badge(ui, &badge, p);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&hit.title)
+                                            .size(16.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(display_path)
+                                    .size(13.0)
+                                    .color(p.text_muted),
+                            );
+                            if !hit.snippet.trim().is_empty() {
+                                ui.add_space(7.0);
+                                render_highlighted_snippet(ui, &hit.snippet, p);
+                            }
+                        })
+                        .response;
+
+                    if resp.interact(Sense::click()).clicked() {
+                        self.selected_hit = Some(idx);
+                        self.active_search_terms =
+                            extract_highlight_terms(&res.query, &hit.matched_terms);
+                        self.config.push_history(&res.query);
+                        self.config.save();
+                        self.spawn_preview(ctx, hit.path.clone());
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+    }
+
+    fn render_indexed_documents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Arquivos indexados")
+                    .size(15.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            if self.api_online && self.stats.total_documents > 0 {
+                egui::Frame::default()
+                    .fill(p.bg_subtle)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(9, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", self.stats.total_documents))
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_secondary),
+                        );
+                    });
+            }
+            if self.loading_docs {
+                ui.label(RichText::new("Carregando...").size(13.0).color(p.accent));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Mais recentes primeiro")
+                        .size(12.5)
+                        .color(p.text_muted),
+                );
+            });
+        });
+        ui.add_space(12.0);
+
+        if !self.api_online && self.indexed_docs.is_empty() {
+            ui.add_space(28.0);
+            egui::Frame::default()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Não foi possível conectar ao servidor")
+                                .size(18.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Inicie o serviço local do Lexicon ou confira o endereço em Ajustes.",
+                            )
+                            .size(14.0)
+                            .color(p.text_secondary),
+                        );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            let pad = ((ui.available_width() - 280.0) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tentar novamente")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.accent_text),
+                                    )
+                                    .fill(p.accent_solid)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(146.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                self.last_error = None;
+                                self.spawn_stats(ctx);
+                                self.spawn_documents(ctx);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Abrir Ajustes")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .fill(p.bg_subtle)
+                                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(124.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                self.show_settings = true;
+                            }
+                        });
+                    });
+                });
+            return;
+        }
+
+        if self.indexed_docs.is_empty() && self.docs_loaded_once {
+            ui.add_space(28.0);
+            egui::Frame::default()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (title, body) = if self.docs_endpoint_missing {
+                            (
+                                "Busca pronta para uso",
+                                "Digite no campo acima para encontrar seus arquivos. Reinicie o servidor local para exibir a lista de arquivos recentes aqui.",
+                            )
+                        } else {
+                            (
+                                "Nenhum arquivo indexado ainda",
+                                "Adicione uma pasta no painel esquerdo e clique em Atualizar índice.",
+                            )
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .size(17.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(body)
+                                .size(14.0)
+                                .color(p.text_secondary),
+                        );
+                        if !self.docs_endpoint_missing {
+                            ui.add_space(14.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Atualizar índice")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.accent_text),
+                                    )
+                                    .fill(p.accent_solid)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(150.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                self.spawn_reindex(ctx);
+                            }
+                        }
+                    });
+                });
+            return;
+        }
+
+        let docs = self.indexed_docs.clone();
+        ScrollArea::vertical()
+            .id_salt("indexed_docs_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (idx, doc) in docs.iter().enumerate() {
+                    let selected = self.selected_doc == Some(idx);
+                    let badge = file_extension_badge(&doc.path);
+                    let display_path = strip_multi_root_prefix(&doc.path);
+
+                    let fill = if selected {
+                        p.bg_card_selected
+                    } else {
+                        p.bg_card
+                    };
+                    let stroke = Stroke::new(
+                        if selected { 1.5_f32 } else { 1.0_f32 },
+                        if selected { p.accent } else { p.border_subtle },
+                    );
+
+                    let resp = egui::Frame::default()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::same(15))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                render_ext_badge(ui, &badge, p);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&doc.title)
+                                            .size(16.0)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format_file_size_pt(doc.size_bytes))
+                                            .size(12.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(display_path)
+                                    .size(13.0)
+                                    .color(p.text_muted),
+                            );
+                            if !doc.snippet.trim().is_empty() {
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&doc.snippet)
+                                            .size(14.0)
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        })
+                        .response;
+
+                    if resp.interact(Sense::click()).clicked() {
+                        self.selected_doc = Some(idx);
+                        self.active_search_terms.clear();
+                        self.spawn_preview(ctx, doc.path.clone());
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        if !self.show_settings {
+            return;
+        }
+
+        let mut open = self.show_settings;
+        egui::Window::new("Ajustes")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(460.0, 0.0))
+            .frame(
+                egui::Frame::default()
+                    .fill(p.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                // Theme toggle
+                ui.label(
+                    RichText::new("Aparência")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                        let active = self.config.theme == mode;
+                        let btn = egui::Button::new(
+                            RichText::new(mode.label())
+                                .size(13.5)
+                                .strong()
+                                .color(if active {
+                                    p.accent_text
+                                } else {
+                                    p.text_primary
+                                }),
+                        )
+                        .fill(if active { p.accent_solid } else { p.bg_subtle })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active {
+                                p.accent_solid
+                            } else {
+                                p.border_subtle
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(vec2(150.0, 36.0));
+                        if ui.add(btn).clicked() {
+                            self.set_theme(ctx, mode);
+                        }
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(14.0);
+
+                // API URL configuration
+                ui.label(
+                    RichText::new("Conexão com o servidor local")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Endereço da API:")
+                        .size(13.0)
+                        .color(p.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.api_url_input)
+                        .hint_text("http://127.0.0.1:5000")
+                        .desired_width(ui.available_width())
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Salvar e conectar")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.accent_text),
+                            )
+                            .fill(p.accent_solid)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(156.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        let normalized = normalize_api_url(&self.api_url_input);
+                        self.api_url_input = normalized.clone();
+                        self.config.api_url = normalized;
+                        self.config.save();
+                        self.last_error = None;
+                        self.spawn_stats(ctx);
+                        self.spawn_documents(ctx);
+                        self.show_toast("Endereço do servidor atualizado.", ToastKind::Success);
+                    }
+                    let reindex_lbl = if self.reindexing {
+                        "Reindexando..."
+                    } else {
+                        "Reindexar agora"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.reindexing,
+                            egui::Button::new(
+                                RichText::new(reindex_lbl)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.accent),
+                            )
+                            .fill(p.accent_soft)
+                            .stroke(Stroke::new(1.0_f32, p.accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(138.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_reindex(ctx);
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(14.0);
+
+                // Technical diagnostics (hidden from main screen)
+                ui.label(
+                    RichText::new("Detalhes técnicos")
+                        .size(14.0)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                egui::Frame::default()
+                    .fill(p.bg_subtle)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        render_stat_row(
+                            ui,
+                            "Status",
+                            if self.api_online {
+                                "Conectado"
+                            } else {
+                                "Desconectado"
+                            },
+                            if self.api_online {
+                                p.status_ok_fg
+                            } else {
+                                p.status_err_fg
+                            },
+                            p,
+                        );
+                        render_stat_row(
+                            ui,
+                            "Arquivos indexados",
+                            &self.stats.total_documents.to_string(),
+                            p.text_primary,
+                            p,
+                        );
+                        render_stat_row(
+                            ui,
+                            "Termos únicos",
+                            &self.stats.unique_terms.to_string(),
+                            p.text_primary,
+                            p,
+                        );
+                        render_stat_row(
+                            ui,
+                            "Tamanho indexado",
+                            &format_file_size_pt(self.stats.total_bytes_indexed),
+                            p.text_primary,
+                            p,
+                        );
+                        render_stat_row(
+                            ui,
+                            "Latência da busca",
+                            &format!(
+                                "{:.2} ms (p50 {:.2} ms)",
+                                self.latency.last(),
+                                self.latency.p50()
+                            ),
+                            p.text_primary,
+                            p,
+                        );
+                        render_stat_row(
+                            ui,
+                            "Memória do servidor (RSS)",
+                            &format!("{:.1} MB", self.stats.rss_mb),
+                            p.text_primary,
+                            p,
+                        );
+                        let watcher_text = if self.stats.watcher.running {
+                            format!(
+                                "Ativo ({} execuções)",
+                                self.stats.watcher.reindex_runs
+                            )
+                        } else {
+                            "Inativo".to_string()
+                        };
+                        render_stat_row(
+                            ui,
+                            "Monitoramento automático",
+                            &watcher_text,
+                            if self.stats.watcher.running {
+                                p.status_ok_fg
+                            } else {
+                                p.text_muted
+                            },
+                            p,
+                        );
+                    });
+            });
+
+        self.show_settings = open;
     }
 }
 
@@ -497,14 +2213,12 @@ impl eframe::App for LexiconDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // Expire toast message.
-        if let Some((_, expires)) = self.toast {
+        if let Some((_, _, expires)) = self.toast {
             if Instant::now() >= expires {
                 self.toast = None;
             }
         }
 
-        // Fire debounced as-you-type search.
         if let Some(deadline) = self.debounce_deadline {
             let now = Instant::now();
             if now >= deadline {
@@ -514,539 +2228,128 @@ impl eframe::App for LexiconDesktopApp {
             }
         }
 
-        // Periodic stats polling for live watcher status.
         if self.last_stats_poll.elapsed() >= Duration::from_secs(STATS_REFRESH_SECS) {
             self.spawn_stats(ctx);
         }
 
         self.handle_keyboard(ctx);
 
-        // Top search header bar.
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::default()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let toggle_label = if self.show_sidebar { "◧" } else { "☰" };
-                    if ui
-                        .add(egui::Button::new(toggle_label).min_size(egui::vec2(30.0, 30.0)))
-                        .on_hover_text("Toggle index management sidebar")
-                        .clicked()
-                    {
-                        self.show_sidebar = !self.show_sidebar;
-                    }
-
-                    ui.label(
-                        RichText::new("lexicon")
-                            .size(19.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.label(
-                        RichText::new("v1.0.0")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(10.0);
-
-                    let available = (ui.available_width() - 320.0).max(200.0);
-                    let search_edit = egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Search files, symbols, \"exact phrase\", ext:md  (/ or Ctrl+K)")
-                        .desired_width(available)
-                        .margin(Margin::symmetric(10, 7));
-                    let response = ui.add(search_edit);
-
-                    if self.focus_search_next {
-                        response.request_focus();
-                        self.focus_search_next = false;
-                    }
-
-                    if response.changed() {
-                        self.schedule_search();
-                    }
-
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        self.trigger_search_now(ctx, true);
-                    }
-
-                    ui.add_space(6.0);
-                    for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Prefix] {
-                        let selected = self.config.mode == mode;
-                        let btn = egui::Button::new(
-                            RichText::new(mode.label())
-                                .size(12.5)
-                                .color(if selected { Color32::WHITE } else { TEXT_MUTED }),
-                        )
-                        .fill(if selected { ACCENT_SOFT } else { BG_CARD })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if selected { ACCENT } else { BORDER_SUBTLE },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() && self.config.mode != mode {
-                            self.config.mode = mode;
-                            self.config.save();
-                            if !self.query.trim().is_empty() {
-                                self.trigger_search_now(ctx, false);
-                            }
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (dot_color, label) = if self.api_online {
-                            (STATUS_OK, "ONLINE")
-                        } else {
-                            (STATUS_ERR, "OFFLINE")
-                        };
-                        ui.label(RichText::new(label).size(11.0).strong().color(dot_color));
-                        ui.label(RichText::new("●").size(10.0).color(dot_color));
-                    });
-                });
-
-                // Real-time autocomplete suggestion pills.
-                if self.show_suggestions && !self.suggestions.is_empty() {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Suggestions:").size(11.5).color(TEXT_MUTED));
-                        let list = self.suggestions.clone();
-                        for (idx, item) in list.iter().enumerate() {
-                            let is_sel = self.selected_suggestion == Some(idx);
-                            let chip = egui::Button::new(
-                                RichText::new(format!("{} ({})", item.term, item.frequency))
-                                    .size(11.5)
-                                    .color(if is_sel { Color32::WHITE } else { TEXT_PRIMARY }),
-                            )
-                            .fill(if is_sel { ACCENT } else { BG_CARD })
-                            .stroke(Stroke::new(1.0_f32, if is_sel { ACCENT } else { BORDER_SUBTLE }))
-                            .corner_radius(CornerRadius::same(12));
-                            if ui.add(chip).clicked() {
-                                self.apply_suggestion(ctx, &item.term);
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-
-        // Bottom status bar with metrics & transient toast.
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(
-                egui::Frame::default()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(16, 6))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Docs: {}  |  Terms: {}  |  Latency: {:.2} ms (p50 {:.2} ms)  |  RSS: {:.1} MB",
-                            self.stats.total_documents,
-                            self.stats.unique_terms,
-                            self.latency.last(),
-                            self.latency.p50(),
-                            self.stats.rss_mb
-                        ))
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                    );
-
-                    ui.separator();
-                    let w_color = if self.stats.watcher.running {
-                        STATUS_OK
-                    } else {
-                        STATUS_WARN
-                    };
-                    let w_text = if self.stats.watcher.running {
-                        format!("Watcher: active ({} runs)", self.stats.watcher.reindex_runs)
-                    } else {
-                        "Watcher: idle".to_string()
-                    };
-                    ui.label(RichText::new(w_text).size(11.5).color(w_color));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some((msg, _)) = &self.toast {
-                            ui.label(RichText::new(msg).size(11.5).color(STATUS_OK));
-                        } else if self.searching {
-                            ui.label(RichText::new("Searching...").size(11.5).color(ACCENT));
-                        } else if self.reindexing {
-                            ui.label(RichText::new("Reindexing...").size(11.5).color(STATUS_WARN));
-                        }
-                    });
-                });
-            });
-
-        // Left sidebar: Index Management, Watched Folders, History, API URL.
-        if self.show_sidebar {
-            egui::SidePanel::left("sidebar")
-                .resizable(true)
-                .default_width(250.0)
-                .min_width(210.0)
-                .max_width(360.0)
-                .frame(
-                    egui::Frame::default()
-                        .fill(BG_PANEL)
-                        .inner_margin(Margin::same(12))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-                )
-                .show(ctx, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| {
-                        ui.label(RichText::new("INDEX STATUS").size(11.0).strong().color(TEXT_MUTED));
-                        ui.add_space(4.0);
-                        egui::Frame::default()
-                            .fill(BG_CARD)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(format!("{} documents", self.stats.total_documents)).strong().color(TEXT_PRIMARY));
-                                ui.label(RichText::new(format!("{} unique terms", self.stats.unique_terms)).size(12.0).color(TEXT_MUTED));
-                                ui.label(RichText::new(format!("p50 latency: {:.2} ms", self.latency.p50())).size(12.0).color(TEXT_MUTED));
-                                ui.add_space(6.0);
-                                let reindex_label = if self.reindexing { "Reindexing..." } else { "↻  Reindexar agora" };
-                                if ui
-                                    .add_enabled(
-                                        !self.reindexing,
-                                        egui::Button::new(RichText::new(reindex_label).strong().color(Color32::WHITE))
-                                            .fill(ACCENT_SOFT)
-                                            .stroke(Stroke::new(1.0_f32, ACCENT))
-                                            .min_size(egui::vec2(ui.available_width(), 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.spawn_reindex(ctx);
-                                }
-                            });
-
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("WATCHED FOLDERS").size(11.0).strong().color(TEXT_MUTED));
-                        ui.add_space(4.0);
-                        let mut remove_idx: Option<usize> = None;
-                        for (idx, folder) in self.editable_folders.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(folder).size(11.5).color(TEXT_PRIMARY))
-                                    .on_hover_text(folder);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("×").on_hover_text("Remove folder").clicked() {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            });
-                        }
-                        if let Some(idx) = remove_idx {
-                            self.editable_folders.remove(idx);
-                            self.folders_dirty = true;
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 44.0).max(80.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_folder_input)
-                                    .hint_text("/abs/path/to/dir")
-                                    .desired_width(w),
-                            );
-                            if ui.small_button("Add").clicked() {
-                                let candidate = self.new_folder_input.trim().to_string();
-                                if !candidate.is_empty() && !self.editable_folders.contains(&candidate) {
-                                    self.editable_folders.push(candidate);
-                                    self.new_folder_input.clear();
-                                    self.folders_dirty = true;
-                                }
-                            }
-                        });
-                        if self.folders_dirty {
-                            ui.add_space(4.0);
-                            if ui
-                                .button(RichText::new("Apply watched folders").size(11.5).color(STATUS_OK))
-                                .clicked()
-                            {
-                                self.spawn_update_folders(ctx);
-                            }
-                        }
-
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("RECENT SEARCHES").size(11.0).strong().color(TEXT_MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if !self.config.history.is_empty() && ui.small_button("Clear").clicked() {
-                                    self.config.history.clear();
-                                    self.config.save();
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        if self.config.history.is_empty() {
-                            ui.label(RichText::new("No searches yet.").size(11.5).color(TEXT_MUTED));
-                        } else {
-                            let hist = self.config.history.clone();
-                            for item in hist {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(&item).size(12.0).color(TEXT_PRIMARY))
-                                            .fill(BG_CARD)
-                                            .min_size(egui::vec2(ui.available_width(), 22.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.query = item;
-                                    self.trigger_search_now(ctx, false);
-                                }
-                            }
-                        }
-
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("API CONNECTION").size(11.0).strong().color(TEXT_MUTED));
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.api_url_input)
-                                .hint_text("http://127.0.0.1:5000")
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(4.0);
-                        if ui
-                            .add(egui::Button::new("Save & Connect").min_size(egui::vec2(ui.available_width(), 24.0)))
-                            .clicked()
-                        {
-                            let normalized = normalize_api_url(&self.api_url_input);
-                            self.api_url_input = normalized.clone();
-                            self.config.api_url = normalized;
-                            self.config.save();
-                            self.last_error = None;
-                            self.spawn_stats(ctx);
-                            self.show_toast("API URL updated.");
-                        }
-                    });
-                });
-        }
-
-        // Right side panel: Document preview.
-        egui::SidePanel::right("preview_panel")
-            .resizable(true)
-            .default_width(440.0)
-            .min_width(280.0)
-            .frame(
-                egui::Frame::default()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::same(14))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("PREVIEW").size(11.0).strong().color(TEXT_MUTED));
-                    if self.loading_preview {
-                        ui.label(RichText::new("Loading...").size(11.0).color(ACCENT));
-                    }
-                });
-                ui.add_space(6.0);
-
-                if let Some(prev) = self.preview.clone() {
-                    ui.label(RichText::new(&prev.title).size(15.5).strong().color(TEXT_PRIMARY));
-                    ui.label(RichText::new(&prev.path).size(11.5).color(ACCENT));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} lines  •  {} bytes{}",
-                                prev.total_lines,
-                                prev.size_bytes,
-                                if prev.truncated { " (truncated)" } else { "" }
-                            ))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let copy_target = if prev.full_path.is_empty() {
-                            prev.path.clone()
-                        } else {
-                            prev.full_path.clone()
-                        };
-                        if ui.button("Copy path").clicked() {
-                            self.copy_to_clipboard(&copy_target);
-                        }
-                        if !prev.full_path.is_empty() && ui.button("Open directory").clicked() {
-                            self.open_parent_directory(&prev.full_path);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&prev.content)
-                                    .font(FontId::monospace(12.0))
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .selectable(true),
-                        );
-                    });
-                } else if let Some(err) = &self.preview_error {
-                    ui.label(RichText::new(err).color(STATUS_ERR).size(12.5));
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("Select a search result to inspect its content.")
-                                .color(TEXT_MUTED)
-                                .size(13.0),
-                        );
-                    });
-                }
-            });
-
-        // Central panel: Search results list.
-        egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(BG_APP).inner_margin(Margin::same(16)))
-            .show(ctx, |ui| {
-                if let Some(err) = &self.last_error {
-                    egui::Frame::default()
-                        .fill(Color32::from_rgb(56, 24, 28))
-                        .stroke(Stroke::new(1.0_f32, STATUS_ERR))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new(err).size(12.0).color(STATUS_ERR));
-                        });
-                    ui.add_space(8.0);
-                }
-
-                if let Some(res) = self.search_result.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} hit(s) in {:.2} ms",
-                                res.total_hits, res.latency_ms
-                            ))
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                        if let Some(dym) = &res.did_you_mean {
-                            ui.separator();
-                            ui.label(RichText::new("Did you mean:").size(12.0).color(TEXT_MUTED));
-                            if ui.link(RichText::new(dym).size(12.0).color(ACCENT)).clicked() {
-                                self.query = dym.clone();
-                                self.trigger_search_now(ctx, true);
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-
-                    if res.hits.is_empty() {
-                        ui.label(
-                            RichText::new("No matching documents found. Try Fuzzy or Prefix/Trie mode.")
-                                .color(TEXT_MUTED)
-                                .size(13.5),
-                        );
-                    } else {
-                        ScrollArea::vertical().show(ui, |ui| {
-                            for (idx, hit) in res.hits.iter().enumerate() {
-                                let selected = self.selected_hit == Some(idx);
-                                let card_frame = egui::Frame::default()
-                                    .fill(if selected { BG_CARD_SELECTED } else { BG_CARD })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if selected { ACCENT } else { BORDER_SUBTLE },
-                                    ))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::same(12));
-
-                                let resp = card_frame
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let badge = file_extension_badge(&hit.path);
-                                            egui::Frame::default()
-                                                .fill(ACCENT_SOFT)
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::symmetric(5, 2))
-                                                .show(ui, |ui| {
-                                                    ui.label(RichText::new(badge).size(10.0).strong().color(ACCENT));
-                                                });
-                                            ui.label(RichText::new(&hit.title).size(14.0).strong().color(TEXT_PRIMARY));
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.label(
-                                                    RichText::new(format!("{:.2}", hit.score))
-                                                        .size(11.5)
-                                                        .color(STATUS_OK),
-                                                );
-                                            });
-                                        });
-                                        ui.label(RichText::new(&hit.path).size(11.5).color(TEXT_MUTED));
-                                        ui.add_space(4.0);
-                                        render_highlighted_snippet(ui, &hit.snippet);
-                                    })
-                                    .response;
-
-                                if resp.interact(egui::Sense::click()).clicked() {
-                                    self.selected_hit = Some(idx);
-                                    self.config.push_history(&res.query);
-                                    self.config.save();
-                                    self.spawn_preview(ctx, hit.path.clone());
-                                }
-                                ui.add_space(6.0);
-                            }
-                        });
-                    }
-                } else {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(120.0);
-                        ui.label(RichText::new("Lexicon Search").size(26.0).strong().color(TEXT_PRIMARY));
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("100% native Rust desktop client • BM25F • Trie • Fuzzy")
-                                .size(13.0)
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(16.0);
-                        ui.label(
-                            RichText::new("Type above to search as-you-type, or use Up/Down/Enter/Esc.")
-                                .size(12.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                }
-            });
+        let p = self.palette();
+        self.render_top_bar(ctx, p);
+        self.render_footer(ctx, p);
+        self.render_sidebar(ctx, p);
+        self.render_preview_panel(ctx, p);
+        self.render_central_panel(ctx, p);
+        self.render_settings_modal(ctx, p);
     }
 }
 
-fn render_highlighted_snippet(ui: &mut egui::Ui, snippet: &str) {
+fn render_ext_badge(ui: &mut egui::Ui, badge: &str, p: Palette) {
+    egui::Frame::default()
+        .fill(p.accent_soft)
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(badge)
+                    .size(10.5)
+                    .strong()
+                    .color(p.accent),
+            );
+        });
+}
+
+fn render_stat_row(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32, p: Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(13.0).color(p.text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).size(13.0).strong().color(value_color));
+        });
+    });
+}
+
+fn render_highlighted_snippet(ui: &mut egui::Ui, snippet: &str, p: Palette) {
     let mut job = egui::text::LayoutJob::default();
     let normal_fmt = TextFormat {
-        font_id: FontId::proportional(12.5),
-        color: TEXT_PRIMARY,
+        font_id: FontId::proportional(14.0),
+        color: p.text_secondary,
+        line_height: Some(20.0),
         ..Default::default()
     };
     let highlight_fmt = TextFormat {
-        font_id: FontId::proportional(12.5),
-        color: HIGHLIGHT_FG,
-        background: HIGHLIGHT_BG,
+        font_id: FontId::proportional(14.0),
+        color: p.highlight_fg,
+        background: p.highlight_bg,
+        line_height: Some(20.0),
         ..Default::default()
     };
 
     for span in parse_snippet_spans(snippet) {
-        job.append(&span.text, 0.0, if span.highlighted { highlight_fmt.clone() } else { normal_fmt.clone() });
+        job.append(
+            &span.text,
+            0.0,
+            if span.highlighted {
+                highlight_fmt.clone()
+            } else {
+                normal_fmt.clone()
+            },
+        );
     }
     ui.label(job);
 }
 
-fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_CARD;
-    visuals.faint_bg_color = BG_CARD;
-    visuals.extreme_bg_color = BG_APP;
-    visuals.selection.bg_fill = ACCENT_SOFT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    ctx.set_visuals(visuals);
+fn render_preview_content(
+    ui: &mut egui::Ui,
+    content: &str,
+    ranges: &[(usize, usize)],
+    font: FontId,
+    line_height: f32,
+    p: Palette,
+) {
+    if ranges.is_empty() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            content,
+            0.0,
+            TextFormat {
+                font_id: font,
+                color: p.text_primary,
+                line_height: Some(line_height),
+                ..Default::default()
+            },
+        );
+        ui.add(egui::Label::new(job).wrap().selectable(true));
+        return;
+    }
 
-    let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
-    ctx.set_style(style);
+    let normal_fmt = TextFormat {
+        font_id: font.clone(),
+        color: p.text_primary,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
+    let highlight_fmt = TextFormat {
+        font_id: font,
+        color: p.highlight_fg,
+        background: p.highlight_bg,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    let mut cursor = 0;
+    for &(start, end) in ranges {
+        if start > cursor && start <= content.len() {
+            job.append(&content[cursor..start], 0.0, normal_fmt.clone());
+        }
+        if end > start && end <= content.len() {
+            job.append(&content[start..end], 0.0, highlight_fmt.clone());
+            cursor = end;
+        }
+    }
+    if cursor < content.len() {
+        job.append(&content[cursor..], 0.0, normal_fmt);
+    }
+
+    ui.add(egui::Label::new(job).wrap().selectable(true));
 }

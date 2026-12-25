@@ -1,6 +1,6 @@
 use crate::models::{
-    ApiErrorBody, FoldersResponse, PreviewResponse, ReindexResponse, SearchMode, SearchResponse,
-    StatsResponse, SuggestResponse,
+    ApiErrorBody, DocumentsResponse, FoldersResponse, PreviewResponse, ReindexResponse, SearchMode,
+    SearchResponse, StatsResponse, SuggestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -30,6 +30,30 @@ pub struct LexiconClient {
     agent: ureq::Agent,
 }
 
+#[derive(Debug, Clone)]
+pub enum ClientError {
+    Connection(String),
+    NotFound(String),
+    Http { status: u16, message: String },
+    InvalidBody(String),
+}
+
+impl ClientError {
+    pub fn friendly_message(&self) -> String {
+        match self {
+            Self::Connection(_) => {
+                "Sem conexão com o servidor local. Verifique se o serviço está em execução."
+                    .to_string()
+            }
+            Self::NotFound(msg) if !msg.is_empty() => msg.clone(),
+            Self::NotFound(_) => "Recurso não encontrado no servidor.".to_string(),
+            Self::Http { message, .. } if !message.is_empty() => message.clone(),
+            Self::Http { status, .. } => format!("O servidor respondeu com erro ({status})."),
+            Self::InvalidBody(_) => "Resposta inválida recebida do servidor.".to_string(),
+        }
+    }
+}
+
 impl Default for LexiconClient {
     fn default() -> Self {
         Self::new()
@@ -53,7 +77,7 @@ impl LexiconClient {
         query: &str,
         mode: SearchMode,
         limit: usize,
-    ) -> Result<SearchResponse, String> {
+    ) -> Result<SearchResponse, ClientError> {
         let url = format!(
             "{base_url}/api/v1/search?q={}&limit={limit}&mode={}",
             percent_encode_query(query),
@@ -67,7 +91,7 @@ impl LexiconClient {
         base_url: &str,
         prefix: &str,
         limit: usize,
-    ) -> Result<SuggestResponse, String> {
+    ) -> Result<SuggestResponse, ClientError> {
         let url = format!(
             "{base_url}/api/v1/suggest?prefix={}&limit={limit}",
             percent_encode_query(prefix)
@@ -75,12 +99,21 @@ impl LexiconClient {
         self.get_json(&url)
     }
 
-    pub fn stats(&self, base_url: &str) -> Result<StatsResponse, String> {
+    pub fn list_documents(
+        &self,
+        base_url: &str,
+        limit: usize,
+    ) -> Result<DocumentsResponse, ClientError> {
+        let url = format!("{base_url}/api/v1/documents?limit={limit}");
+        self.get_json(&url)
+    }
+
+    pub fn stats(&self, base_url: &str) -> Result<StatsResponse, ClientError> {
         let url = format!("{base_url}/api/v1/stats");
         self.get_json(&url)
     }
 
-    pub fn preview(&self, base_url: &str, path: &str) -> Result<PreviewResponse, String> {
+    pub fn preview(&self, base_url: &str, path: &str) -> Result<PreviewResponse, ClientError> {
         let url = format!(
             "{base_url}/api/v1/documents/preview?path={}&max_bytes=131072",
             percent_encode_query(path)
@@ -88,13 +121,13 @@ impl LexiconClient {
         self.get_json(&url)
     }
 
-    pub fn reindex(&self, base_url: &str) -> Result<ReindexResponse, String> {
+    pub fn reindex(&self, base_url: &str) -> Result<ReindexResponse, ClientError> {
         let url = format!("{base_url}/api/v1/index");
         let response = self
             .agent
             .post(&url)
             .send_empty()
-            .map_err(|e| format!("Connection error: {e}"))?;
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
         parse_response(response)
     }
 
@@ -102,46 +135,50 @@ impl LexiconClient {
         &self,
         base_url: &str,
         folders: &[String],
-    ) -> Result<FoldersResponse, String> {
+    ) -> Result<FoldersResponse, ClientError> {
         let url = format!("{base_url}/api/v1/folders");
         let payload = json!({ "folders": folders });
         let response = self
             .agent
             .put(&url)
             .send_json(&payload)
-            .map_err(|e| format!("Connection error: {e}"))?;
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
         parse_response(response)
     }
 
-    fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, String> {
+    fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, ClientError> {
         let response = self
             .agent
             .get(url)
             .call()
-            .map_err(|e| format!("Connection error: {e}"))?;
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
         parse_response(response)
     }
 }
 
 fn parse_response<T: DeserializeOwned>(
     mut response: ureq::http::Response<ureq::Body>,
-) -> Result<T, String> {
+) -> Result<T, ClientError> {
     let status = response.status().as_u16();
     let body = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Failed reading response body: {e}"))?;
+        .map_err(|e| ClientError::InvalidBody(e.to_string()))?;
 
     if (200..300).contains(&status) {
-        serde_json::from_str::<T>(&body)
-            .map_err(|e| format!("Invalid JSON response (HTTP {status}): {e}"))
+        serde_json::from_str::<T>(&body).map_err(|e| ClientError::InvalidBody(e.to_string()))
     } else {
-        if let Ok(err) = serde_json::from_str::<ApiErrorBody>(&body) {
-            if !err.error.is_empty() {
-                return Err(format!("HTTP {status}: {}", err.error));
-            }
+        let api_msg = serde_json::from_str::<ApiErrorBody>(&body)
+            .map(|b| b.error)
+            .unwrap_or_default();
+        if status == 404 {
+            Err(ClientError::NotFound(api_msg))
+        } else {
+            Err(ClientError::Http {
+                status,
+                message: api_msg,
+            })
         }
-        Err(format!("API returned HTTP {status}"))
     }
 }
 

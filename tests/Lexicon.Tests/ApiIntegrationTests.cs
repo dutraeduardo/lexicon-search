@@ -76,6 +76,18 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(1, reindexJson.GetProperty("schema_version").GetInt32());
         Assert.Equal(2, reindexJson.GetProperty("unchanged").GetInt32());
 
+        var docs = await _client.GetAsync("/api/v1/documents?limit=10");
+        Assert.Equal(HttpStatusCode.OK, docs.StatusCode);
+        AssertSecurityHeaders(docs);
+        var docsJson = await docs.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, docsJson.GetProperty("schema_version").GetInt32());
+        Assert.Equal(2, docsJson.GetProperty("total_documents").GetInt32());
+        Assert.Equal(2, docsJson.GetProperty("documents").GetArrayLength());
+
+        var badDocs = await _client.GetAsync("/api/v1/documents?limit=999");
+        Assert.Equal(HttpStatusCode.BadRequest, badDocs.StatusCode);
+        AssertSecurityHeaders(badDocs);
+
         var openApi = await _client.GetAsync("/openapi.json");
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();

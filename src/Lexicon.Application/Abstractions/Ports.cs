@@ -13,6 +13,8 @@ public interface ISearchIndexPort
 
     IndexStatsSnapshot GetStats(WatcherStatusSnapshot watcherStatus);
 
+    DocumentListResult ListDocuments(int limit);
+
     IndexDocumentResult IndexFile(string relativeOrFullPath);
 
     DeleteDocumentResult DeleteDocument(string relativePath);

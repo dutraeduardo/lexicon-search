@@ -23,6 +23,11 @@
     { "ac": "AC-19", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IndexSerializerTests.RejectsMalformedCountsDeltasUnknownDocIdsAndTrailingBytes" },
     { "ac": "AC-20", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IncrementalIndexerTests.SkipsEscapingFileSymlinksAndDirectorySymlinkLoops" },
     { "ac": "AC-21", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "IndexWatchServiceTests.WatcherIgnoresOutOfRootSymlinkEscapesAndCoordinatesReindex" },
-    { "ac": "AC-22", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "ApiIntegrationTests.InvalidQueryParametersReturnBadRequest" }
+    { "ac": "AC-22", "spec": "specs/005-security-and-integrity-hardening.spec.md", "test": "ApiIntegrationTests.InvalidQueryParametersReturnBadRequest" },
+    { "ac": "AC-23", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "ApiIntegrationTests.EndpointsReturnExpectedSchemaAndSecurityHeaders" },
+    { "ac": "AC-24", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::uses_portuguese_mode_labels_and_tooltips" },
+    { "ac": "AC-25", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::loads_legacy_config_without_theme_field" },
+    { "ac": "AC-26", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::finds_case_insensitive_utf8_highlight_ranges" },
+    { "ac": "AC-27", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::formats_friendly_names_sizes_and_locations" }
   ]
 }

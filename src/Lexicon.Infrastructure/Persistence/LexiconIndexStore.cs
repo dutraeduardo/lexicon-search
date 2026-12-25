@@ -48,6 +48,60 @@ public sealed class LexiconIndexStore : ISearchIndexPort, IDocumentStorePort
             Watcher: watcherStatus);
     }
 
+    public DocumentListResult ListDocuments(int limit)
+    {
+        var stats = _engine.Index.GetStats();
+        var docs = _engine.Index.GetRecentDocuments(limit);
+        var items = new DocumentListItem[docs.Count];
+
+        for (var i = 0; i < docs.Count; i++)
+        {
+            var doc = docs[i];
+            var ticks = Math.Clamp(doc.LastWriteUtcTicks, DateTimeOffset.MinValue.Ticks, DateTimeOffset.MaxValue.Ticks);
+            var modified = new DateTimeOffset(ticks, TimeSpan.Zero);
+            items[i] = new DocumentListItem(
+                Path: doc.RelativePath,
+                Title: doc.Title,
+                SizeBytes: doc.FileSizeBytes,
+                LastModifiedUtc: modified,
+                Snippet: BuildCompactSnippet(doc.SnippetText, 180));
+        }
+
+        return new DocumentListResult(stats.TotalDocuments, items);
+    }
+
+    private static string BuildCompactSnippet(string raw, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var builder = new System.Text.StringBuilder(Math.Min(raw.Length, maxChars + 4));
+        var prevSpace = true;
+
+        for (var i = 0; i < raw.Length && builder.Length < maxChars; i++)
+        {
+            var ch = raw[i];
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    builder.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                builder.Append(ch);
+                prevSpace = false;
+            }
+        }
+
+        var trimmed = builder.ToString().Trim();
+        return raw.Length > maxChars && trimmed.Length >= maxChars - 1 ? $"{trimmed}…" : trimmed;
+    }
+
     public IndexDocumentResult IndexFile(string relativeOrFullPath)
     {
         var fullPath = ResolveAndValidateDocumentPath(relativeOrFullPath, out var root, out var relativePath);

@@ -2,6 +2,24 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
+## [1.1.0] - 2026-12-25
+
+### Changed & Added
+- **Redesign completo de UI/UX do `lexicon-desktop` (100% Rust nativo, `eframe`/`egui`):**
+  - Interface 100% em português claro e humano no estilo Spotlight/Raycast, removendo termos técnicos e mistura de idiomas da tela principal.
+  - Barra de busca ampla e centralizada com foco automático (`"Buscar nos seus arquivos e notas..."`), botão interno de limpeza e pílulas grandes de modo com tooltips: **Exata**, **Aproximada** (padrão) e **Prefixo**.
+  - Badge discreto **Conectado** / **Desconectado** e botão **Ajustes** (com ícones vetoriais nativos via `egui::Painter`, sem depender de fontes de emoji) concentrando URL da API, latência (`last`/`p50`), RSS, status do monitoramento automático, reindexação manual e alternância **Tema Escuro / Tema Claro** (persistida em `config.json` com compatibilidade retroativa).
+  - Paleta de alto contraste (WCAG AA/AAA) para ambos os temas, tipografia ampliada (títulos `16px`, snippets/preview `14–14.5px`, rótulos `13px`) e espaçamentos generosos.
+  - Painel esquerdo enxuto com **Pastas monitoradas** (nomes amigáveis, `+ Adicionar pasta` inline, `Atualizar índice`) e **Buscas recentes** clicáveis.
+  - **Zero tela vazia:** exibição imediata de **Arquivos indexados** ao abrir com a busca vazia; quando a busca retorna 0 resultados, exibe exatamente a pasta monitorada pesquisada com botões de 1 clique **Tentar busca aproximada** e **Limpar busca**.
+  - Preview de leitura confortável com cabeçalho destacado, **Copiar caminho**, **Abrir pasta**, tipografia adaptativa (proporcional para notas/Markdown e monoespaçada para código) e destaque visual seguro para UTF-8 no termo buscado.
+- **API `.NET 9` (`GET /api/v1/documents`):**
+  - Novo endpoint leve `GET /api/v1/documents?limit=N` (`1..200`, padrão `50`) seguindo Clean Architecture + CQRS/MediatR (`ListDocumentsQuery`, `InvertedIndex.GetRecentDocuments`, `LexiconIndexStore.ListDocuments`) com cabeçalhos de segurança e documentação em `OpenApiSpec`.
+  - Fallback gracioso no desktop caso conectado temporariamente a uma instância anterior sem o endpoint (`HTTP 404`).
+- **Specs & Testes:**
+  - Adicionada `specs/006-desktop-ui-redesign.spec.md` e rastreabilidade `AC-23..AC-27` em `harness/traceability.json`.
+  - **56/56** testes xUnit (.NET 9, 0 warnings) e **13/13** testes unitários Rust (`cargo test`).
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
