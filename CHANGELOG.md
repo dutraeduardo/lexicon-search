@@ -2,6 +2,30 @@
 
 All notable changes to `lexicon-search` are documented in this file.
 
+## [1.2.0] - 2026-12-26
+
+### Added & Changed
+- **Smart Search Default Mode (`Inteligente`, Backend `.NET 9` & Desktop Rust):**
+  - Added `SearchOptions.Smart` (`SearchMode.Smart`, default across `SearchDocumentsQuery`, `GET /api/v1/search`, and `lexicon-desktop`) combining:
+    1. High-priority normalized filename, stem, and relative path matching (`hand`, `readme`, `app.rs`, `desktop/src`) even when a Markdown H1 differs from the filename.
+    2. Real-time partial prefix (`PrefixTrie`) and substring matching, preserving mid-word prefixes that collide with PT-BR stopwords (`ser`, `para`, `com`) and multi-term coordination ranking.
+    3. Full PT-BR diacritic- and case-insensitive normalization across content, titles, filenames, and `path:` filters (`saude` ↔ `saúde`, `configuracao` ↔ `Configuração`, `mae` ↔ `mãe`).
+    4. Automatic Damerau-Levenshtein fuzzy fallback when direct/partial matching misses, filling `corrections` and `did_you_mean`.
+  - Preserved advanced modes (**Exata**, **Aproximada**, **Prefixo**) with clear tooltips and inline explanation for **Inteligente**.
+- **Multi-Extension Filtering (`QueryParser`, `SearchEngine`, API, Desktop):**
+  - `QueryParser` now supports comma-separated extensions (`ext:cs,rs,ts,py`), and `GET /api/v1/search` accepts optional `&ext=...` with strict validation.
+  - Added clickable file-type chips in `lexicon-desktop`: **Todos**, **Markdown (.md)**, **Código (.cs, .rs, .ts, .py)**, and **Config (.json, .yml, .toml)** filtering both live searches and recent documents.
+- **Friendly Folder Picker, Direct Actions, Favorites & In-Preview Search (`lexicon-desktop`):**
+  - Added 1-click shortcut chips for existing common folders (`~/SecondBrain`, `~/projetos`, `~/Documentos`, `~/CerebroMae`), `~/` path expansion, and clear PT-BR validation errors for missing or empty directories.
+  - Added double-click and `Enter` to open the selected file in the default system app (`xdg-open` / `open` / `explorer`).
+  - Added preview action buttons: **Abrir arquivo**, **Abrir pasta**, **Copiar caminho**, **Copiar trecho**, and **Favorito / Fixar** (star toggle persisted in `config.json` v2 with automatic v1 -> `Smart` migration and sidebar quick-access list).
+  - Added in-preview search bar (PT-BR accent-insensitive) showing occurrence count (`X de Y ocorrências`), circular **Anterior** / **Próxima** buttons, distinct active highlight color, and auto-scroll to the active line.
+  - Global keyboard shortcuts: `Ctrl+K` / `/` focuses search, `↑`/`↓` navigates, `Enter` opens selected file, `Esc` clears in cascade.
+- **Specs & Tests (Strict TDD Red -> Green -> Refactor):**
+  - Added `specs/007-smart-search-and-desktop-features.spec.md` and `AC-28..AC-36` in `harness/traceability.json`.
+  - Updated `OpenApiSpec` and `/health` version to `1.2.0`.
+  - **62/62** xUnit tests (.NET 9, 0 warnings) and **18/18** Rust unit tests (`cargo test`, 0 warnings).
+
 ## [1.1.0] - 2026-12-25
 
 ### Changed & Added

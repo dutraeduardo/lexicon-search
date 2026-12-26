@@ -36,7 +36,8 @@ No Lucene.NET. No Elasticsearch. No NLP packages. Every core data structure and 
 - **Damerau-Levenshtein Fuzzy Search (`Fuzzy/LevenshteinMatcher.cs`):** Optimal string alignment distance (substitution, insertion, deletion, adjacent transposition) with `stackalloc`/`ArrayPool` DP buffers, length-bucket and padded-trigram pruning, edit-distance penalties (`d=1: 0.72`, `d=2: 0.45`), and `did_you_mean` / `corrections` metadata.
 - **Atomic Binary Storage & Real-Time Watcher (`Storage/`, `Lexicon.Infrastructure/`):** Versioned `.lex` format (`LEXI` header, `FormatVersion = 1`, delta-encoded 7-bit varints, FNV-1a 64-bit integrity checksum, `IXEL` footer) written atomically (`*.tmp` + flush to disk + `File.Move`). Incremental scanner skips unchanged files via `(FileSizeBytes, LastWriteUtcTicks)` and FNV-1a content hash, and the API optionally watches configured folders via `FileSystemWatcher` with a `500 ms` debounce.
 - **Clean Architecture & CQRS (`Lexicon.Application/`, `Lexicon.Infrastructure/`, `Lexicon.Api/`):** Strict inward-pointing layers with **MediatR** + **FluentValidation** (`LoggingBehavior` → `ValidationBehavior` → handler), typed domain/security exceptions (`400`/`403`/`404`), and per-IP fixed-window rate limiting (`429`).
-- **Native Rust Desktop Client (`desktop/` -> `lexicon-desktop`):** 100% Rust GUI built with **`eframe`/`egui` 0.31** (`glow`, `wayland`, `x11`), zero WebView, `#![forbid(unsafe_code)]`, debounced as-you-type search (`Exact`/`Fuzzy`/`Prefix`), Trie suggestion chips, document preview with copy-path & open-directory, watched-folders editor, rolling p50 latency tracker, and keyboard navigation (`Ctrl+K`, `/`, `Up`/`Down`, `Enter`, `Esc`).
+- **Native Rust Desktop Client (`desktop/` -> `lexicon-desktop`):** 100% Rust GUI built with **`eframe`/`egui` 0.31** (`glow`, `wayland`, `x11`), zero WebView, `#![forbid(unsafe_code)]`, Smart Search default mode (**Inteligente** + **Exata**, **Aproximada**, **Prefixo**), 1-click common folder shortcuts with empty-folder validation, clickable file-type chips (`Todos`, `Markdown`, `Código`, `Config`), direct actions (`Abrir arquivo`, `Abrir pasta`, `Copiar caminho`, `Copiar trecho`, double-click/`Enter`), persisted Favorites, find-inside-preview with occurrence navigation (`Anterior`/`Próxima` + auto-scroll), rolling p50 latency tracker, and global shortcuts (`Ctrl+K`, `/`, `↑`/`↓`, `Enter`, `Esc`).
+- **Smart Search Default Mode (`SearchEngine.cs` `v1.2.0`):** Combines high-priority filename/path matching (`hand`, `readme`, `app.rs`), real-time prefix & substring matching (including stopword-colliding mid-word prefixes), PT-BR accent- and case-insensitive normalization (`saude` ↔ `saúde`, `configuracao` ↔ `Configuração`, `mae` ↔ `mãe`), multi-term coordination, and automatic Damerau-Levenshtein fuzzy fallback when direct matching misses.
 
 ## Measured Benchmarks (`v0.2.1`)
 
@@ -95,7 +96,7 @@ lexicon stats --index notes.lex --json
 lexicon bench --docs 2500 --queries 500
 ```
 
-### REST API (`v1.0.0`), Live Watcher & Web Playground
+### REST API (`v1.2.0`), Live Watcher & Web Playground
 
 ```bash
 # Serve read/search/reindex endpoints strictly jailed to LEXICON_ROOT_PATH
@@ -109,7 +110,8 @@ Endpoints (`schema_version: 1`, hardened with strict SHA-256 `Content-Security-P
 - `GET /` (zero-dependency HTML Search Playground with live Trie autocomplete & chips)
 - `GET /health`
 - `GET /openapi.json`
-- `GET /api/v1/search?q="inverted+index"+ext:md&limit=10&mode=fuzzy` (`exact`, `fuzzy`, `prefix`; legacy `fuzzy=true|false` supported)
+- `GET /api/v1/search?q=saude&limit=10&mode=smart&ext=md,markdown` (`smart` default, plus `exact`, `fuzzy`, `prefix`; optional comma-separated `ext` filter; legacy `fuzzy=true|false` supported)
+- `GET /api/v1/documents?limit=50` (recently modified indexed documents)
 - `GET /api/v1/suggest?prefix=inv&limit=8`
 - `GET /api/v1/stats`
 - `POST /api/v1/index` (reindexes **only** server-configured `RootPath` / watched folders)
@@ -148,8 +150,8 @@ lexicon-search/
 │   └── Lexicon.Cli/            # Dependency-free CLI + reproducible benchmark runner
 ├── desktop/                    # 100% Rust native client (lexicon-desktop, eframe/egui, no WebView)
 ├── tests/
-│   └── Lexicon.Tests/          # 56 xUnit unit, CQRS, architecture, concurrency, security & HTTP tests
-├── specs/                      # SDD specifications (AC-01..AC-22)
+│   └── Lexicon.Tests/          # 62 xUnit unit, Smart Search, CQRS, architecture, concurrency, security & HTTP tests
+├── specs/                      # SDD specifications (AC-01..AC-36)
 ├── harness/                    # Spec-to-test traceability matrix
 ├── docs/                       # Architecture, benchmarks & PT-BR guide
 └── scripts/                    # Local installer, uninstaller & deterministic harness check

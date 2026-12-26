@@ -4,7 +4,8 @@ public enum SearchMode
 {
     Exact = 0,
     Fuzzy = 1,
-    Prefix = 2
+    Prefix = 2,
+    Smart = 3
 }
 
 public sealed record WatcherStatusSnapshot(

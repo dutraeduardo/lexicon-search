@@ -1,6 +1,6 @@
 use crate::models::{
-    ApiErrorBody, DocumentsResponse, FoldersResponse, PreviewResponse, ReindexResponse, SearchMode,
-    SearchResponse, StatsResponse, SuggestResponse,
+    ApiErrorBody, DocumentsResponse, FileTypeFilter, FoldersResponse, PreviewResponse,
+    ReindexResponse, SearchMode, SearchResponse, StatsResponse, SuggestResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -25,6 +25,25 @@ pub fn percent_encode_query(input: &str) -> String {
     out
 }
 
+/// Builds the `/api/v1/search` URL including mode and optional extension filter chip.
+pub fn build_search_url(
+    base_url: &str,
+    query: &str,
+    mode: SearchMode,
+    limit: usize,
+    filter: FileTypeFilter,
+) -> String {
+    let mut url = format!(
+        "{base_url}/api/v1/search?q={}&limit={limit}&mode={}",
+        percent_encode_query(query),
+        mode.as_query_param()
+    );
+    if let Some(ext) = filter.as_ext_query_param() {
+        url.push_str("&ext=");
+        url.push_str(&percent_encode_query(ext));
+    }
+    url
+}
 #[derive(Clone)]
 pub struct LexiconClient {
     agent: ureq::Agent,
@@ -76,13 +95,10 @@ impl LexiconClient {
         base_url: &str,
         query: &str,
         mode: SearchMode,
+        filter: FileTypeFilter,
         limit: usize,
     ) -> Result<SearchResponse, ClientError> {
-        let url = format!(
-            "{base_url}/api/v1/search?q={}&limit={limit}&mode={}",
-            percent_encode_query(query),
-            mode.as_query_param()
-        );
+        let url = build_search_url(base_url, query, mode, limit, filter);
         self.get_json(&url)
     }
 
@@ -193,5 +209,32 @@ mod tests {
             "hello%20world%20%26%20ext%3Amd"
         );
         assert_eq!(percent_encode_query("a/b-c_d.rs"), "a%2Fb-c_d.rs");
+    }
+
+    #[test]
+    fn builds_search_url_with_smart_mode_and_optional_ext_filter() {
+        let u1 = build_search_url(
+            "http://127.0.0.1:5000",
+            "saude",
+            SearchMode::Smart,
+            30,
+            FileTypeFilter::All,
+        );
+        assert_eq!(
+            u1,
+            "http://127.0.0.1:5000/api/v1/search?q=saude&limit=30&mode=smart"
+        );
+
+        let u2 = build_search_url(
+            "http://127.0.0.1:5000",
+            "configuracao",
+            SearchMode::Smart,
+            30,
+            FileTypeFilter::Code,
+        );
+        assert_eq!(
+            u2,
+            "http://127.0.0.1:5000/api/v1/search?q=configuracao&limit=30&mode=smart&ext=cs%2Crs%2Cts%2Cpy"
+        );
     }
 }

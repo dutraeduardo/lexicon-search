@@ -20,6 +20,8 @@ const specs = [
   "specs/003-cli-api-and-benchmarks.spec.md",
   "specs/004-query-parser-watch-and-playground.spec.md",
   "specs/005-security-and-integrity-hardening.spec.md",
+  "specs/006-desktop-ui-redesign.spec.md",
+  "specs/007-smart-search-and-desktop-features.spec.md",
   "harness/traceability.json",
   "README.md",
   "docs/ARCHITECTURE.md",

@@ -1,15 +1,17 @@
 use crate::client::{ClientError, LexiconClient};
 use crate::models::{
-    empty_search_location_label, extract_highlight_terms, file_extension_badge,
-    find_highlight_ranges, format_file_size_pt, friendly_folder_name, is_code_file,
-    normalize_api_url, parse_snippet_spans, step_selection, strip_multi_root_prefix, AppConfig,
-    DocumentListItem, DocumentsResponse, FoldersResponse, LatencyTracker, PreviewResponse,
-    ReindexResponse, SearchMode, SearchResponse, StatsResponse, SuggestResponse, SuggestionItem,
-    ThemeMode,
+    discover_common_folders, empty_search_location_label, extract_copy_excerpt,
+    extract_highlight_terms, file_extension_badge, find_highlight_ranges, format_file_size_pt,
+    friendly_folder_name, is_code_file, normalize_api_url, parse_snippet_spans,
+    resolve_local_full_path, split_content_around_active_line, step_occurrence_index,
+    step_selection, strip_multi_root_prefix, validate_folder_candidate, AppConfig,
+    CommonFolderShortcut, DocumentListItem, DocumentsResponse, FileTypeFilter, FoldersResponse,
+    LatencyTracker, PreviewResponse, ReindexResponse, SearchMode, SearchResponse, StatsResponse,
+    SuggestResponse, SuggestionItem, ThemeMode,
 };
 use crate::theme::{
     apply_theme, paint_close_icon, paint_file_icon, paint_folder_icon, paint_gear_icon,
-    paint_search_icon, paint_sidebar_icon, Palette,
+    paint_search_icon, paint_sidebar_icon, paint_star_icon, Palette,
 };
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText,
@@ -65,6 +67,7 @@ pub struct LexiconDesktopApp {
 
     query: String,
     active_search_terms: Vec<String>,
+    file_filter: FileTypeFilter,
     focus_search_next: bool,
     debounce_deadline: Option<Instant>,
     search_req_id: u64,
@@ -88,12 +91,17 @@ pub struct LexiconDesktopApp {
 
     preview: Option<PreviewResponse>,
     preview_error: Option<String>,
+    preview_find_query: String,
+    preview_active_occ: Option<usize>,
+    preview_scroll_to_active: bool,
     last_error: Option<String>,
 
     toast: Option<(String, ToastKind, Instant)>,
 
     adding_folder: bool,
     new_folder_input: String,
+    folder_validation_error: Option<String>,
+    common_folders: Vec<CommonFolderShortcut>,
     focus_folder_next: bool,
     editable_folders: Vec<String>,
     folders_dirty: bool,
@@ -110,6 +118,9 @@ impl LexiconDesktopApp {
         let (tx, rx) = mpsc::channel();
         let api_url_input = config.api_url.clone();
         let client = LexiconClient::new();
+        let common_folders = dirs::home_dir()
+            .map(|h| discover_common_folders(&h))
+            .unwrap_or_default();
 
         let mut app = Self {
             client,
@@ -123,6 +134,7 @@ impl LexiconDesktopApp {
             docs_endpoint_missing: false,
             query: String::new(),
             active_search_terms: Vec::new(),
+            file_filter: FileTypeFilter::All,
             focus_search_next: true,
             debounce_deadline: None,
             search_req_id: 0,
@@ -142,10 +154,15 @@ impl LexiconDesktopApp {
             latency: LatencyTracker::default(),
             preview: None,
             preview_error: None,
+            preview_find_query: String::new(),
+            preview_active_occ: None,
+            preview_scroll_to_active: false,
             last_error: None,
             toast: None,
             adding_folder: false,
             new_folder_input: String::new(),
+            folder_validation_error: None,
+            common_folders,
             focus_folder_next: false,
             editable_folders: Vec::new(),
             folders_dirty: false,
@@ -221,6 +238,7 @@ impl LexiconDesktopApp {
         let search_id = self.search_req_id;
         let suggest_id = self.suggest_req_id;
         let mode = self.config.mode;
+        let filter = self.file_filter;
         let base_url = self.base_url();
 
         let client_s = self.client.clone();
@@ -228,7 +246,7 @@ impl LexiconDesktopApp {
         let ctx_s = ctx.clone();
         let q_s = trimmed.clone();
         thread::spawn(move || {
-            let result = client_s.search(&base_url, &q_s, mode, 30);
+            let result = client_s.search(&base_url, &q_s, mode, filter, 30);
             let _ = tx_s.send(WorkerEvent::Search {
                 req_id: search_id,
                 result,
@@ -428,11 +446,20 @@ impl LexiconDesktopApp {
                     self.loading_preview = false;
                     match result {
                         Ok(prev) => {
+                            let same_file = self
+                                .preview
+                                .as_ref()
+                                .is_some_and(|cur| cur.path == prev.path);
+                            if !same_file {
+                                self.preview_active_occ = None;
+                                self.preview_scroll_to_active = false;
+                            }
                             self.preview = Some(prev);
                             self.preview_error = None;
                         }
                         Err(err) => {
                             self.preview = None;
+                            self.preview_active_occ = None;
                             let clean = strip_multi_root_prefix(&path);
                             self.preview_error = Some(format!(
                                 "Não foi possível abrir a visualização de \"{clean}\": {}",
@@ -526,11 +553,17 @@ impl LexiconDesktopApp {
             if self.adding_folder {
                 self.adding_folder = false;
                 self.new_folder_input.clear();
+                self.folder_validation_error = None;
                 return;
             }
             if self.show_suggestions {
                 self.show_suggestions = false;
                 self.selected_suggestion = None;
+                return;
+            }
+            if !self.preview_find_query.is_empty() {
+                self.preview_find_query.clear();
+                self.preview_active_occ = None;
                 return;
             }
             if !self.query.is_empty() {
@@ -551,9 +584,11 @@ impl LexiconDesktopApp {
             if down {
                 self.selected_suggestion =
                     step_selection(self.selected_suggestion, self.suggestions.len(), 1);
+                return;
             } else if up {
                 self.selected_suggestion =
                     step_selection(self.selected_suggestion, self.suggestions.len(), -1);
+                return;
             } else if enter {
                 if let Some(idx) = self.selected_suggestion {
                     if let Some(item) = self.suggestions.get(idx) {
@@ -563,25 +598,36 @@ impl LexiconDesktopApp {
                     }
                 }
             }
-            return;
         }
 
         if let Some(res) = self.search_result.as_ref() {
             if !res.hits.is_empty() && (down || up || enter) {
                 let len = res.hits.len();
+                if enter && self.debounce_deadline.is_none() && self.query.trim() == res.query.trim()
+                {
+                    if let Some(idx) = self.selected_hit {
+                        if let Some(hit) = res.hits.get(idx) {
+                            let path = hit.path.clone();
+                            self.open_api_document(&path);
+                            return;
+                        }
+                    }
+                }
                 let mut to_preview: Option<(String, Vec<String>, String)> = None;
                 if down {
                     self.selected_hit = step_selection(self.selected_hit, len, 1);
                 } else if up {
                     self.selected_hit = step_selection(self.selected_hit, len, -1);
                 }
-                if let Some(idx) = self.selected_hit {
-                    if let Some(hit) = res.hits.get(idx) {
-                        to_preview = Some((
-                            hit.path.clone(),
-                            hit.matched_terms.clone(),
-                            res.query.clone(),
-                        ));
+                if down || up {
+                    if let Some(idx) = self.selected_hit {
+                        if let Some(hit) = res.hits.get(idx) {
+                            to_preview = Some((
+                                hit.path.clone(),
+                                hit.matched_terms.clone(),
+                                res.query.clone(),
+                            ));
+                        }
                     }
                 }
                 if let Some((path, matched, q)) = to_preview {
@@ -589,27 +635,66 @@ impl LexiconDesktopApp {
                     self.spawn_preview(ctx, path);
                 }
             }
-        } else if self.query.trim().is_empty() && !self.indexed_docs.is_empty() && (down || up) {
-            let len = self.indexed_docs.len();
-            if down {
-                self.selected_doc = step_selection(self.selected_doc, len, 1);
-            } else if up {
-                self.selected_doc = step_selection(self.selected_doc, len, -1);
-            }
-            if let Some(idx) = self.selected_doc {
-                if let Some(doc) = self.indexed_docs.get(idx) {
-                    let path = doc.path.clone();
-                    self.active_search_terms.clear();
-                    self.spawn_preview(ctx, path);
+        } else if self.query.trim().is_empty() {
+            let filtered = self.filtered_indexed_docs();
+            if !filtered.is_empty() && (down || up || enter) {
+                let len = filtered.len();
+                if enter && !ctx.wants_keyboard_input() {
+                    if let Some(idx) = self.selected_doc {
+                        if let Some(doc) = filtered.get(idx) {
+                            let path = doc.path.clone();
+                            self.open_api_document(&path);
+                            return;
+                        }
+                    }
+                }
+                if down {
+                    self.selected_doc = step_selection(self.selected_doc, len, 1);
+                } else if up {
+                    self.selected_doc = step_selection(self.selected_doc, len, -1);
+                }
+                if down || up {
+                    if let Some(idx) = self.selected_doc {
+                        if let Some(doc) = filtered.get(idx) {
+                            let path = doc.path.clone();
+                            self.active_search_terms.clear();
+                            self.spawn_preview(ctx, path);
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn copy_to_clipboard(&mut self, text: &str) {
+    fn filtered_indexed_docs(&self) -> Vec<DocumentListItem> {
+        self.indexed_docs
+            .iter()
+            .filter(|d| self.file_filter.matches_path(&d.path))
+            .cloned()
+            .collect()
+    }
+
+    fn preview_terms(&self) -> Vec<String> {
+        let find = self.preview_find_query.trim();
+        if !find.is_empty() {
+            vec![find.to_string()]
+        } else {
+            self.active_search_terms.clone()
+        }
+    }
+
+    fn active_search_snippet_for(&self, api_path: &str) -> &str {
+        self.search_result
+            .as_ref()
+            .and_then(|res| res.hits.iter().find(|h| h.path == api_path))
+            .map(|h| h.snippet.as_str())
+            .unwrap_or("")
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, ok_msg: &str) {
         match arboard::Clipboard::new() {
             Ok(mut clip) => match clip.set_text(text.to_string()) {
-                Ok(()) => self.show_toast("Caminho copiado!", ToastKind::Success),
+                Ok(()) => self.show_toast(ok_msg, ToastKind::Success),
                 Err(_) => self.show_toast(
                     "Não foi possível copiar para a área de transferência.",
                     ToastKind::Error,
@@ -622,14 +707,7 @@ impl LexiconDesktopApp {
         }
     }
 
-    fn open_parent_directory(&mut self, full_path: &str) {
-        let path = Path::new(full_path);
-        let target = if path.is_dir() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-
+    fn open_with_system(&mut self, target: &Path, is_folder: bool) {
         let result = if cfg!(target_os = "macos") {
             Command::new("open").arg(target).spawn()
         } else if cfg!(target_os = "windows") {
@@ -638,15 +716,80 @@ impl LexiconDesktopApp {
             Command::new("xdg-open").arg(target).spawn()
         };
 
+        let label = friendly_folder_name(&target.display().to_string());
         match result {
-            Ok(_) => self.show_toast(
-                format!("Pasta aberta: {}", friendly_folder_name(&target.display().to_string())),
-                ToastKind::Success,
-            ),
-            Err(_) => self.show_toast(
-                "Não foi possível abrir a pasta no gerenciador de arquivos.",
-                ToastKind::Error,
-            ),
+            Ok(_) => {
+                let msg = if is_folder {
+                    format!("Pasta aberta: {label}")
+                } else {
+                    format!("Arquivo aberto: {label}")
+                };
+                self.show_toast(msg, ToastKind::Success);
+            }
+            Err(_) => {
+                let msg = if is_folder {
+                    "Não foi possível abrir a pasta no gerenciador de arquivos."
+                } else {
+                    "Não foi possível abrir o arquivo com o aplicativo padrão (xdg-open)."
+                };
+                self.show_toast(msg, ToastKind::Error);
+            }
+        }
+    }
+
+    fn open_api_document(&mut self, api_path: &str) {
+        let resolved = resolve_local_full_path(
+            api_path,
+            &self.stats.watcher.watched_folders,
+            &self.stats.root_path,
+            self.preview.as_ref(),
+        );
+        if let Some(full) = resolved {
+            if full.exists() {
+                self.open_with_system(&full, false);
+                return;
+            }
+        }
+        self.show_toast(
+            "Caminho local do arquivo não encontrado para abrir.",
+            ToastKind::Error,
+        );
+    }
+
+    fn open_parent_directory(&mut self, full_path: &str) {
+        let path = Path::new(full_path);
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        self.open_with_system(target, true);
+    }
+
+    fn try_add_folder(&mut self, raw: &str) {
+        let home = dirs::home_dir();
+        match validate_folder_candidate(raw, home.as_deref()) {
+            Ok(valid) => {
+                if !self.editable_folders.contains(&valid) {
+                    self.editable_folders.push(valid.clone());
+                    self.folders_dirty = true;
+                    self.show_toast(
+                        format!(
+                            "Pasta \"{}\" adicionada. Clique em Aplicar alterações.",
+                            friendly_folder_name(&valid)
+                        ),
+                        ToastKind::Success,
+                    );
+                } else {
+                    self.show_toast("Esta pasta já está na lista.", ToastKind::Success);
+                }
+                self.new_folder_input.clear();
+                self.folder_validation_error = None;
+                self.adding_folder = false;
+            }
+            Err(err) => {
+                self.folder_validation_error = Some(err);
+            }
         }
     }
 
@@ -864,13 +1007,13 @@ impl LexiconDesktopApp {
 
                 ui.add_space(10.0);
 
-                // Row 2: Generous centered search mode pills + tooltips
+                // Row 2: Generous centered search mode pills + tooltips (Inteligente default)
                 ui.horizontal(|ui| {
-                    let pills_w = 340.0;
+                    let pills_w = 468.0;
                     let pad = ((ui.available_width() - pills_w) * 0.5).max(0.0);
                     ui.add_space(pad);
 
-                    for mode in [SearchMode::Exact, SearchMode::Fuzzy, SearchMode::Prefix] {
+                    for mode in SearchMode::ALL {
                         let selected = self.config.mode == mode;
                         let fill = if selected {
                             p.accent_solid
@@ -891,6 +1034,11 @@ impl LexiconDesktopApp {
                             },
                         );
 
+                        let min_w = if mode == SearchMode::Smart {
+                            116.0
+                        } else {
+                            104.0
+                        };
                         let btn = egui::Button::new(
                             RichText::new(mode.label())
                                 .size(13.0)
@@ -900,7 +1048,7 @@ impl LexiconDesktopApp {
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(18))
-                        .min_size(vec2(98.0, 31.0));
+                        .min_size(vec2(min_w, 31.0));
 
                         if ui
                             .add(btn)
@@ -923,6 +1071,55 @@ impl LexiconDesktopApp {
                                 .size(12.5)
                                 .color(p.accent),
                         );
+                    }
+                });
+
+                if self.config.mode == SearchMode::Smart {
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "Modo Inteligente: busca por nome do arquivo, parte da palavra, sem acento e corrige erros automaticamente.",
+                            )
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                    });
+                }
+
+                // Row 3: Quick file-type filter chips
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let chips_est_w = 576.0;
+                    let pad = ((ui.available_width() - chips_est_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+
+                    for filter in FileTypeFilter::ALL {
+                        let active = self.file_filter == filter;
+                        let fill = if active { p.accent_soft } else { p.bg_card };
+                        let fg = if active { p.accent } else { p.text_secondary };
+                        let stroke = Stroke::new(
+                            1.0_f32,
+                            if active { p.accent } else { p.border_subtle },
+                        );
+                        let chip = egui::Button::new(
+                            RichText::new(filter.label())
+                                .size(12.0)
+                                .strong()
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(vec2(0.0, 26.0));
+                        if ui.add(chip).clicked() && self.file_filter != filter {
+                            self.file_filter = filter;
+                            if !self.query.trim().is_empty() {
+                                self.trigger_search_now(ctx, false);
+                            } else {
+                                self.selected_doc = None;
+                            }
+                        }
                     }
                 });
 
@@ -998,7 +1195,7 @@ impl LexiconDesktopApp {
                             ui.label(RichText::new(msg).size(12.5).strong().color(color));
                         } else {
                             ui.label(
-                                RichText::new("Setas para navegar  •  Enter para buscar  •  Ctrl+K para focar  •  Esc para limpar")
+                                RichText::new("Ctrl+K ou / para buscar  •  ↑↓ para navegar  •  Enter ou 2x clique para abrir  •  Esc para limpar")
                                     .size(12.0)
                                     .color(p.text_muted),
                             );
@@ -1106,7 +1303,72 @@ impl LexiconDesktopApp {
 
                     ui.add_space(6.0);
 
+                    if !self.common_folders.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Atalhos rápidos:")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(3.0);
+                        let shortcuts = self.common_folders.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for sc in shortcuts {
+                                let path_str = sc.path.to_string_lossy().to_string();
+                                let already_added = self.editable_folders.iter().any(|f| {
+                                    f.trim_end_matches('/') == path_str.trim_end_matches('/')
+                                });
+                                let chip_label = if already_added {
+                                    format!("✓ {}", sc.label)
+                                } else if sc.is_empty {
+                                    format!("{} (vazia)", sc.label)
+                                } else {
+                                    format!("+ {}", sc.label)
+                                };
+                                let fill = if already_added {
+                                    p.status_ok_bg
+                                } else if sc.is_empty {
+                                    p.status_warn_bg
+                                } else {
+                                    p.bg_subtle
+                                };
+                                let fg = if already_added {
+                                    p.status_ok_fg
+                                } else if sc.is_empty {
+                                    p.status_warn_fg
+                                } else {
+                                    p.text_primary
+                                };
+                                let tooltip = if already_added {
+                                    "Esta pasta já está sendo monitorada."
+                                } else if sc.is_empty {
+                                    "Pasta vazia ou sem arquivos compatíveis."
+                                } else {
+                                    "Clique para adicionar esta pasta em 1 clique."
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(chip_label).size(11.5).color(fg),
+                                        )
+                                        .fill(fill)
+                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(12)),
+                                    )
+                                    .on_hover_text(tooltip)
+                                    .clicked()
+                                    && !already_added
+                                {
+                                    self.adding_folder = true;
+                                    self.new_folder_input = path_str.clone();
+                                    self.try_add_folder(&path_str);
+                                }
+                            }
+                        });
+                    }
+
                     if self.adding_folder {
+                        ui.add_space(6.0);
                         egui::Frame::default()
                             .fill(p.bg_subtle)
                             .corner_radius(CornerRadius::same(8))
@@ -1114,15 +1376,26 @@ impl LexiconDesktopApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let edit = egui::TextEdit::singleline(&mut self.new_folder_input)
-                                    .hint_text("Ex.: /home/linux/Documentos")
+                                    .hint_text("Ex.: ~/Documentos ou /home/linux/notas")
                                     .desired_width(ui.available_width());
                                 let resp = ui.add(edit);
                                 if self.focus_folder_next {
                                     resp.request_focus();
                                     self.focus_folder_next = false;
                                 }
+                                if resp.changed() {
+                                    self.folder_validation_error = None;
+                                }
                                 let submitted = resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(Key::Enter));
+                                if let Some(err) = &self.folder_validation_error {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(err)
+                                            .size(12.0)
+                                            .color(p.status_err_fg),
+                                    );
+                                }
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     if ui
@@ -1140,15 +1413,8 @@ impl LexiconDesktopApp {
                                         .clicked()
                                         || submitted
                                     {
-                                        let candidate = self.new_folder_input.trim().to_string();
-                                        if !candidate.is_empty()
-                                            && !self.editable_folders.contains(&candidate)
-                                        {
-                                            self.editable_folders.push(candidate);
-                                            self.new_folder_input.clear();
-                                            self.folders_dirty = true;
-                                            self.adding_folder = false;
-                                        }
+                                        let candidate = self.new_folder_input.clone();
+                                        self.try_add_folder(&candidate);
                                     }
                                     if ui
                                         .add(
@@ -1164,26 +1430,34 @@ impl LexiconDesktopApp {
                                     {
                                         self.adding_folder = false;
                                         self.new_folder_input.clear();
+                                        self.folder_validation_error = None;
                                     }
                                 });
                             });
-                    } else if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("+ Adicionar pasta")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(p.text_primary),
+                    } else {
+                        if let Some(err) = &self.folder_validation_error {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(12.0).color(p.status_err_fg));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("+ Digitar caminho de pasta")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(ui.available_width(), 34.0)),
                             )
-                            .fill(p.bg_card)
-                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(vec2(ui.available_width(), 34.0)),
-                        )
-                        .clicked()
-                    {
-                        self.adding_folder = true;
-                        self.focus_folder_next = true;
+                            .clicked()
+                        {
+                            self.adding_folder = true;
+                            self.folder_validation_error = None;
+                            self.focus_folder_next = true;
+                        }
                     }
 
                     if self.folders_dirty {
@@ -1233,11 +1507,96 @@ impl LexiconDesktopApp {
                         self.spawn_reindex(ctx);
                     }
 
-                    ui.add_space(22.0);
+                    ui.add_space(20.0);
                     ui.separator();
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
 
-                    // Section 2: Buscas recentes
+                    // Section 2: Favoritos / Fixados
+                    ui.horizontal(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_star_icon(ui.painter(), sr.center(), 6.5, true, p.status_warn_fg);
+                        ui.label(
+                            RichText::new("Favoritos")
+                                .size(13.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                    });
+                    ui.add_space(6.0);
+
+                    if self.config.favorites.is_empty() {
+                        ui.label(
+                            RichText::new("Fixe arquivos pela leitura rápida para abrir em 1 clique.")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let favs = self.config.favorites.clone();
+                        let mut remove_fav: Option<String> = None;
+                        for fav in favs {
+                            egui::Frame::default()
+                                .fill(p.bg_card)
+                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let label = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(&fav.title)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(strip_multi_root_prefix(&fav.path));
+                                        if label.clicked() {
+                                            self.spawn_preview(ctx, fav.path.clone());
+                                        } else if label.double_clicked() {
+                                            self.open_api_document(&fav.path);
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let (xr, xresp) = ui.allocate_exact_size(
+                                                    vec2(18.0, 18.0),
+                                                    Sense::click(),
+                                                );
+                                                paint_close_icon(
+                                                    ui.painter(),
+                                                    xr.center(),
+                                                    3.8,
+                                                    if xresp.hovered() {
+                                                        p.status_err_fg
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                );
+                                                if xresp
+                                                    .on_hover_text("Remover dos favoritos")
+                                                    .clicked()
+                                                {
+                                                    remove_fav = Some(fav.path.clone());
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                        if let Some(p_rem) = remove_fav {
+                            self.config.toggle_favorite(&p_rem, "");
+                            self.config.save();
+                        }
+                    }
+
+                    ui.add_space(20.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
+                    // Section 3: Buscas recentes
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Buscas recentes")
@@ -1329,15 +1688,23 @@ impl LexiconDesktopApp {
                     };
                     let badge = file_extension_badge(&prev.path);
                     let code_mode = is_code_file(&prev.path);
-                    let highlight_ranges = if self.active_search_terms.is_empty() {
+                    let active_terms = self.preview_terms();
+                    let highlight_ranges = if active_terms.is_empty() {
                         Vec::new()
                     } else {
-                        find_highlight_ranges(
-                            &prev.content,
-                            &self.active_search_terms,
-                            MAX_PREVIEW_HIGHLIGHTS,
-                        )
+                        find_highlight_ranges(&prev.content, &active_terms, MAX_PREVIEW_HIGHLIGHTS)
                     };
+                    if highlight_ranges.is_empty() {
+                        self.preview_active_occ = None;
+                    } else if self
+                        .preview_active_occ
+                        .is_none_or(|idx| idx >= highlight_ranges.len())
+                    {
+                        self.preview_active_occ = Some(0);
+                    }
+                    let active_occ_idx = self.preview_active_occ;
+                    let active_range = active_occ_idx.and_then(|i| highlight_ranges.get(i).copied());
+                    let is_fav = self.config.is_favorite(&prev.path);
 
                     // Header card
                     egui::Frame::default()
@@ -1352,12 +1719,56 @@ impl LexiconDesktopApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&prev.title)
-                                            .size(18.0)
+                                            .size(17.5)
                                             .strong()
                                             .color(p.text_primary),
                                     )
                                     .wrap(),
                                 );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (sr, sresp) = ui.allocate_exact_size(
+                                        vec2(28.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    if sresp.hovered() {
+                                        ui.painter().circle_filled(
+                                            sr.center(),
+                                            13.0,
+                                            p.bg_subtle,
+                                        );
+                                    }
+                                    paint_star_icon(
+                                        ui.painter(),
+                                        sr.center(),
+                                        7.5,
+                                        is_fav,
+                                        if is_fav {
+                                            p.status_warn_fg
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    );
+                                    if sresp
+                                        .on_hover_text(if is_fav {
+                                            "Remover dos favoritos"
+                                        } else {
+                                            "Fixar nos favoritos"
+                                        })
+                                        .clicked()
+                                    {
+                                        let added =
+                                            self.config.toggle_favorite(&prev.path, &prev.title);
+                                        self.config.save();
+                                        self.show_toast(
+                                            if added {
+                                                "Arquivo fixado nos favoritos!"
+                                            } else {
+                                                "Removido dos favoritos."
+                                            },
+                                            ToastKind::Success,
+                                        );
+                                    }
+                                });
                             });
                             ui.add_space(4.0);
                             ui.add(
@@ -1379,59 +1790,196 @@ impl LexiconDesktopApp {
                             if prev.truncated {
                                 meta.push_str("  •  visualização parcial");
                             }
-                            if !highlight_ranges.is_empty() {
-                                let label = if highlight_ranges.len() == 1 {
-                                    "  •  1 destaque".to_string()
-                                } else {
-                                    format!("  •  {} destaques", highlight_ranges.len())
-                                };
-                                meta.push_str(&label);
-                            }
                             ui.label(RichText::new(meta).size(12.5).color(p.text_secondary));
 
                             ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Copiar caminho")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(p.text_primary),
+                            ui.horizontal_wrapped(|ui| {
+                                let local_file = resolve_local_full_path(
+                                    &prev.path,
+                                    &self.stats.watcher.watched_folders,
+                                    &self.stats.root_path,
+                                    Some(&prev),
+                                );
+                                if let Some(full) = local_file {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Abrir arquivo")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.accent_text),
+                                            )
+                                            .fill(p.accent_solid)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(vec2(106.0, 30.0)),
                                         )
-                                        .fill(p.bg_subtle)
-                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(126.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.copy_to_clipboard(&display_path);
+                                        .clicked()
+                                    {
+                                        self.open_with_system(&full, false);
+                                    }
                                 }
                                 if !prev.full_path.is_empty()
                                     && ui
                                         .add(
                                             egui::Button::new(
                                                 RichText::new("Abrir pasta")
-                                                    .size(13.0)
+                                                    .size(12.5)
                                                     .strong()
                                                     .color(p.accent),
                                             )
                                             .fill(p.accent_soft)
                                             .stroke(Stroke::new(1.0_f32, p.accent))
                                             .corner_radius(CornerRadius::same(8))
-                                            .min_size(vec2(110.0, 32.0)),
+                                            .min_size(vec2(96.0, 30.0)),
                                         )
                                         .clicked()
                                 {
                                     self.open_parent_directory(&prev.full_path);
                                 }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Copiar caminho")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.bg_subtle)
+                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(114.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.copy_to_clipboard(&display_path, "Caminho copiado!");
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Copiar trecho")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.bg_subtle)
+                                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(106.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let fallback = self.active_search_snippet_for(&prev.path);
+                                    let excerpt =
+                                        extract_copy_excerpt(&prev.content, active_range, fallback);
+                                    self.copy_to_clipboard(&excerpt, "Trecho copiado!");
+                                }
                             });
                         });
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
 
-                    // Comfortable reading pane with smooth vertical scroll & term highlighting
+                    // Find inside preview + occurrence navigation bar
+                    egui::Frame::default()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let find_edit =
+                                    egui::TextEdit::singleline(&mut self.preview_find_query)
+                                        .hint_text("Buscar neste arquivo...")
+                                        .desired_width(148.0);
+                                let resp = ui.add(find_edit);
+                                if resp.changed() {
+                                    self.preview_active_occ = None;
+                                    self.preview_scroll_to_active = true;
+                                }
+                                if !self.preview_find_query.is_empty()
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(13.0).color(p.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Limpar busca no arquivo")
+                                        .clicked()
+                                {
+                                    self.preview_find_query.clear();
+                                    self.preview_active_occ = None;
+                                }
+
+                                let count_label = if active_terms.is_empty() {
+                                    String::new()
+                                } else if highlight_ranges.is_empty() {
+                                    "0 ocorrências".to_string()
+                                } else if highlight_ranges.len() == 1 {
+                                    "1 de 1 ocorrência".to_string()
+                                } else {
+                                    let cur = active_occ_idx.unwrap_or(0) + 1;
+                                    format!("{cur} de {} ocorrências", highlight_ranges.len())
+                                };
+                                if !count_label.is_empty() {
+                                    ui.label(
+                                        RichText::new(count_label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if highlight_ranges.is_empty() {
+                                                p.text_muted
+                                            } else {
+                                                p.accent
+                                            }),
+                                    );
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let has_hits = !highlight_ranges.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            has_hits,
+                                            egui::Button::new(
+                                                RichText::new("Próxima").size(12.0),
+                                            )
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.preview_active_occ = step_occurrence_index(
+                                            self.preview_active_occ,
+                                            highlight_ranges.len(),
+                                            1,
+                                        );
+                                        self.preview_scroll_to_active = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_hits,
+                                            egui::Button::new(
+                                                RichText::new("Anterior").size(12.0),
+                                            )
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.preview_active_occ = step_occurrence_index(
+                                            self.preview_active_occ,
+                                            highlight_ranges.len(),
+                                            -1,
+                                        );
+                                        self.preview_scroll_to_active = true;
+                                    }
+                                });
+                            });
+                        });
+
+                    ui.add_space(10.0);
+
+                    // Comfortable reading pane with smooth vertical scroll & active occurrence jump
+                    let scroll_now = self.preview_scroll_to_active;
+                    self.preview_scroll_to_active = false;
                     egui::Frame::default()
                         .fill(p.bg_input)
                         .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -1452,6 +2000,8 @@ impl LexiconDesktopApp {
                                         ui,
                                         &prev.content,
                                         &highlight_ranges,
+                                        active_occ_idx,
+                                        scroll_now,
                                         font,
                                         line_height,
                                         p,
@@ -1637,7 +2187,7 @@ impl LexiconDesktopApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Tentar busca aproximada")
+                                        RichText::new("Tentar modo Inteligente")
                                             .size(13.5)
                                             .strong()
                                             .color(p.accent_text),
@@ -1649,7 +2199,8 @@ impl LexiconDesktopApp {
                                 )
                                 .clicked()
                             {
-                                self.config.mode = SearchMode::Fuzzy;
+                                self.config.mode = SearchMode::Smart;
+                                self.file_filter = FileTypeFilter::All;
                                 self.config.save();
                                 self.trigger_search_now(ctx, false);
                             }
@@ -1695,6 +2246,7 @@ impl LexiconDesktopApp {
                         if selected { p.accent } else { p.border_subtle },
                     );
 
+                    let is_fav = self.config.is_favorite(&hit.path);
                     let resp = egui::Frame::default()
                         .fill(fill)
                         .stroke(stroke)
@@ -1713,6 +2265,21 @@ impl LexiconDesktopApp {
                                     )
                                     .wrap(),
                                 );
+                                if is_fav {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            vec2(14.0, 14.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_star_icon(
+                                            ui.painter(),
+                                            sr.center(),
+                                            6.0,
+                                            true,
+                                            p.status_warn_fg,
+                                        );
+                                    });
+                                }
                             });
                             ui.add_space(3.0);
                             ui.label(
@@ -1725,9 +2292,13 @@ impl LexiconDesktopApp {
                                 render_highlighted_snippet(ui, &hit.snippet, p);
                             }
                         })
-                        .response;
+                        .response
+                        .interact(Sense::click());
 
-                    if resp.interact(Sense::click()).clicked() {
+                    if resp.double_clicked() {
+                        self.selected_hit = Some(idx);
+                        self.open_api_document(&hit.path);
+                    } else if resp.clicked() {
                         self.selected_hit = Some(idx);
                         self.active_search_terms =
                             extract_highlight_terms(&res.query, &hit.matched_terms);
@@ -1903,7 +2474,47 @@ impl LexiconDesktopApp {
             return;
         }
 
-        let docs = self.indexed_docs.clone();
+        let docs = self.filtered_indexed_docs();
+        if docs.is_empty() && !self.indexed_docs.is_empty() {
+            ui.add_space(20.0);
+            egui::Frame::default()
+                .fill(p.bg_card)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(22))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Nenhum arquivo do tipo \"{}\" na lista recente.",
+                                self.file_filter.label()
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Mostrar todos os tipos")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.accent_text),
+                                )
+                                .fill(p.accent_solid)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .clicked()
+                        {
+                            self.file_filter = FileTypeFilter::All;
+                        }
+                    });
+                });
+            return;
+        }
         ScrollArea::vertical()
             .id_salt("indexed_docs_scroll")
             .auto_shrink([false, false])
@@ -1912,6 +2523,7 @@ impl LexiconDesktopApp {
                     let selected = self.selected_doc == Some(idx);
                     let badge = file_extension_badge(&doc.path);
                     let display_path = strip_multi_root_prefix(&doc.path);
+                    let is_fav = self.config.is_favorite(&doc.path);
 
                     let fill = if selected {
                         p.bg_card_selected
@@ -1947,6 +2559,19 @@ impl LexiconDesktopApp {
                                             .size(12.5)
                                             .color(p.text_muted),
                                     );
+                                    if is_fav {
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            vec2(14.0, 14.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_star_icon(
+                                            ui.painter(),
+                                            sr.center(),
+                                            6.0,
+                                            true,
+                                            p.status_warn_fg,
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(3.0);
@@ -1967,9 +2592,13 @@ impl LexiconDesktopApp {
                                 );
                             }
                         })
-                        .response;
+                        .response
+                        .interact(Sense::click());
 
-                    if resp.interact(Sense::click()).clicked() {
+                    if resp.double_clicked() {
+                        self.selected_doc = Some(idx);
+                        self.open_api_document(&doc.path);
+                    } else if resp.clicked() {
                         self.selected_doc = Some(idx);
                         self.active_search_terms.clear();
                         self.spawn_preview(ctx, doc.path.clone());
@@ -2298,58 +2927,149 @@ fn render_highlighted_snippet(ui: &mut egui::Ui, snippet: &str, p: Palette) {
     ui.label(job);
 }
 
+fn render_segment_job(
+    ui: &mut egui::Ui,
+    text: &str,
+    base_offset: usize,
+    ranges: &[(usize, usize)],
+    active_occ_idx: Option<usize>,
+    normal_fmt: &TextFormat,
+    highlight_fmt: &TextFormat,
+    active_fmt: &TextFormat,
+) -> egui::Response {
+    let seg_end = base_offset + text.len();
+    let mut job = egui::text::LayoutJob::default();
+    let mut cursor = base_offset;
+
+    for (idx, &(start, end)) in ranges.iter().enumerate() {
+        if end <= base_offset {
+            continue;
+        }
+        if start >= seg_end {
+            break;
+        }
+        let s = start.max(base_offset);
+        let e = end.min(seg_end);
+        if s > cursor {
+            job.append(
+                &text[(cursor - base_offset)..(s - base_offset)],
+                0.0,
+                normal_fmt.clone(),
+            );
+        }
+        if e > s {
+            let fmt = if active_occ_idx == Some(idx) {
+                active_fmt
+            } else {
+                highlight_fmt
+            };
+            job.append(&text[(s - base_offset)..(e - base_offset)], 0.0, fmt.clone());
+            cursor = e;
+        }
+    }
+
+    if cursor < seg_end {
+        job.append(&text[(cursor - base_offset)..], 0.0, normal_fmt.clone());
+    }
+
+    ui.add(egui::Label::new(job).wrap().selectable(true))
+}
+
 fn render_preview_content(
     ui: &mut egui::Ui,
     content: &str,
     ranges: &[(usize, usize)],
+    active_occ_idx: Option<usize>,
+    scroll_to_active: bool,
     font: FontId,
     line_height: f32,
     p: Palette,
 ) {
-    if ranges.is_empty() {
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            content,
-            0.0,
-            TextFormat {
-                font_id: font,
-                color: p.text_primary,
-                line_height: Some(line_height),
-                ..Default::default()
-            },
-        );
-        ui.add(egui::Label::new(job).wrap().selectable(true));
-        return;
-    }
-
     let normal_fmt = TextFormat {
         font_id: font.clone(),
         color: p.text_primary,
         line_height: Some(line_height),
         ..Default::default()
     };
+    if ranges.is_empty() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(content, 0.0, normal_fmt);
+        ui.add(egui::Label::new(job).wrap().selectable(true));
+        return;
+    }
+
     let highlight_fmt = TextFormat {
-        font_id: font,
+        font_id: font.clone(),
         color: p.highlight_fg,
         background: p.highlight_bg,
         line_height: Some(line_height),
         ..Default::default()
     };
+    let active_fmt = TextFormat {
+        font_id: font,
+        color: p.active_highlight_fg,
+        background: p.active_highlight_bg,
+        line_height: Some(line_height),
+        ..Default::default()
+    };
 
-    let mut job = egui::text::LayoutJob::default();
-    let mut cursor = 0;
-    for &(start, end) in ranges {
-        if start > cursor && start <= content.len() {
-            job.append(&content[cursor..start], 0.0, normal_fmt.clone());
-        }
-        if end > start && end <= content.len() {
-            job.append(&content[start..end], 0.0, highlight_fmt.clone());
-            cursor = end;
-        }
-    }
-    if cursor < content.len() {
-        job.append(&content[cursor..], 0.0, normal_fmt);
+    if let Some(active_range) = active_occ_idx.and_then(|i| ranges.get(i).copied()) {
+        let split = split_content_around_active_line(content, active_range);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if !split.before.is_empty() {
+                render_segment_job(
+                    ui,
+                    split.before.trim_end_matches('\n'),
+                    0,
+                    ranges,
+                    active_occ_idx,
+                    &normal_fmt,
+                    &highlight_fmt,
+                    &active_fmt,
+                );
+            }
+            let active_resp = render_segment_job(
+                ui,
+                split.active_line,
+                split.active_start,
+                ranges,
+                active_occ_idx,
+                &normal_fmt,
+                &highlight_fmt,
+                &active_fmt,
+            );
+            if scroll_to_active {
+                active_resp.scroll_to_me(Some(Align::Center));
+            }
+            if !split.after.is_empty() {
+                let after_text = split.after.strip_prefix('\n').unwrap_or(split.after);
+                let after_base = split.active_end + (split.after.len() - after_text.len());
+                if !after_text.is_empty() {
+                    render_segment_job(
+                        ui,
+                        after_text,
+                        after_base,
+                        ranges,
+                        active_occ_idx,
+                        &normal_fmt,
+                        &highlight_fmt,
+                        &active_fmt,
+                    );
+                }
+            }
+        });
+        return;
     }
 
-    ui.add(egui::Label::new(job).wrap().selectable(true));
+    render_segment_job(
+        ui,
+        content,
+        0,
+        ranges,
+        active_occ_idx,
+        &normal_fmt,
+        &highlight_fmt,
+        &active_fmt,
+    );
 }

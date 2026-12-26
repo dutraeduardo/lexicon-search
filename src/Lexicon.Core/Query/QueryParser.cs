@@ -131,10 +131,13 @@ public static class QueryParser
 
             if (TryParseFilter(token, "ext:", out var extValue))
             {
-                var normalized = NormalizeExtension(extValue);
-                if (normalized is not null && seenExt.Add(normalized))
+                foreach (var part in extValue.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    extensions.Add(normalized);
+                    var normalized = NormalizeExtension(part);
+                    if (normalized is not null && seenExt.Add(normalized))
+                    {
+                        extensions.Add(normalized);
+                    }
                 }
 
                 continue;

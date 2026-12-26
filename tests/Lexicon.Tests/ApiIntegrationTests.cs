@@ -25,6 +25,12 @@ public sealed class ApiIntegrationTests : IDisposable
         File.WriteAllText(
             Path.Combine(_tempRoot, "trie.cs"),
             "public sealed class PrefixTrie { public void Suggest() {} }");
+        File.WriteAllText(
+            Path.Combine(_tempRoot, "handoff.md"),
+            "# Resumo Operacional\nConfiguração de saúde da mãe pronta para validação.");
+        File.WriteAllText(
+            Path.Combine(_tempRoot, "config.toml"),
+            "modo = \"smart\"\nporta = 5000");
 
         _factory = new WebApplicationFactory<Program>()
             .WithWebHostBuilder(builder =>
@@ -66,7 +72,7 @@ public sealed class ApiIntegrationTests : IDisposable
         AssertSecurityHeaders(stats);
         var statsJson = await stats.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(1, statsJson.GetProperty("schema_version").GetInt32());
-        Assert.Equal(2, statsJson.GetProperty("total_documents").GetInt32());
+        Assert.Equal(4, statsJson.GetProperty("total_documents").GetInt32());
         Assert.True(statsJson.GetProperty("rss_mb").GetDouble() > 0);
 
         var reindex = await _client.PostAsync("/api/v1/index", content: null);
@@ -74,15 +80,15 @@ public sealed class ApiIntegrationTests : IDisposable
         AssertSecurityHeaders(reindex);
         var reindexJson = await reindex.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(1, reindexJson.GetProperty("schema_version").GetInt32());
-        Assert.Equal(2, reindexJson.GetProperty("unchanged").GetInt32());
+        Assert.Equal(4, reindexJson.GetProperty("unchanged").GetInt32());
 
         var docs = await _client.GetAsync("/api/v1/documents?limit=10");
         Assert.Equal(HttpStatusCode.OK, docs.StatusCode);
         AssertSecurityHeaders(docs);
         var docsJson = await docs.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(1, docsJson.GetProperty("schema_version").GetInt32());
-        Assert.Equal(2, docsJson.GetProperty("total_documents").GetInt32());
-        Assert.Equal(2, docsJson.GetProperty("documents").GetArrayLength());
+        Assert.Equal(4, docsJson.GetProperty("total_documents").GetInt32());
+        Assert.Equal(4, docsJson.GetProperty("documents").GetArrayLength());
 
         var badDocs = await _client.GetAsync("/api/v1/documents?limit=999");
         Assert.Equal(HttpStatusCode.BadRequest, badDocs.StatusCode);
@@ -92,7 +98,7 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, openApi.StatusCode);
         var openApiJson = await openApi.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("3.1.0", openApiJson.GetProperty("openapi").GetString());
-        Assert.Equal("1.0.0", openApiJson.GetProperty("info").GetProperty("version").GetString());
+        Assert.Equal("1.2.0", openApiJson.GetProperty("info").GetProperty("version").GetString());
 
         var playground = await _client.GetAsync("/");
         Assert.Equal(HttpStatusCode.OK, playground.StatusCode);
@@ -177,6 +183,51 @@ public sealed class ApiIntegrationTests : IDisposable
         var response = await _client.GetAsync(url);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         AssertSecurityHeaders(response);
+    }
+
+    [Fact]
+    public async Task SmartSearchAndExtensionFilterEndpointsWorkEndToEnd()
+    {
+        // Default mode is smart: accent-insensitive PT-BR ("saude", "configuracao", "mae")
+        foreach (var term in new[] { "saude", "configuracao", "mae" })
+        {
+            var resp = await _client.GetAsync($"/api/v1/search?q={term}");
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var json = await resp.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("smart", json.GetProperty("mode").GetString());
+            Assert.True(json.GetProperty("total_hits").GetInt32() >= 1);
+            Assert.Equal("handoff.md", json.GetProperty("hits")[0].GetProperty("path").GetString());
+        }
+
+        // Partial filename match ("hand" -> "handoff.md")
+        var byName = await _client.GetAsync("/api/v1/search?q=hand");
+        Assert.Equal(HttpStatusCode.OK, byName.StatusCode);
+        var byNameJson = await byName.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("handoff.md", byNameJson.GetProperty("hits")[0].GetProperty("path").GetString());
+
+        // Automatic fuzzy fallback in smart mode ("configurcao" -> "configuracao")
+        var fuzzyFallback = await _client.GetAsync("/api/v1/search?q=configurcao");
+        Assert.Equal(HttpStatusCode.OK, fuzzyFallback.StatusCode);
+        var fallbackJson = await fuzzyFallback.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("smart", fallbackJson.GetProperty("mode").GetString());
+        Assert.True(fallbackJson.GetProperty("total_hits").GetInt32() >= 1);
+        Assert.True(fallbackJson.GetProperty("corrections").GetArrayLength() >= 1);
+
+        // Extension filter query param (&ext=cs,rs,ts,py and &ext=json,yml,toml)
+        var codeFilter = await _client.GetAsync("/api/v1/search?q=pre&ext=cs,rs,ts,py");
+        Assert.Equal(HttpStatusCode.OK, codeFilter.StatusCode);
+        var codeJson = await codeFilter.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, codeJson.GetProperty("total_hits").GetInt32());
+        Assert.Equal("trie.cs", codeJson.GetProperty("hits")[0].GetProperty("path").GetString());
+
+        var cfgFilter = await _client.GetAsync("/api/v1/search?q=porta&ext=json,yml,toml");
+        Assert.Equal(HttpStatusCode.OK, cfgFilter.StatusCode);
+        var cfgJson = await cfgFilter.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, cfgJson.GetProperty("total_hits").GetInt32());
+        Assert.Equal("config.toml", cfgJson.GetProperty("hits")[0].GetProperty("path").GetString());
+
+        var duplicateExt = await _client.GetAsync("/api/v1/search?q=porta&ext=md&ext=toml");
+        Assert.Equal(HttpStatusCode.BadRequest, duplicateExt.StatusCode);
     }
 
     [Fact]

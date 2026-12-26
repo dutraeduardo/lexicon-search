@@ -14,7 +14,7 @@ public static class OpenApiSpec
         info = new
         {
             title = "Lexicon Search API",
-            version = "1.0.0",
+            version = "1.2.0",
             description = "Local full-text search engine REST API built with Clean Architecture, CQRS + MediatR, inverted index, Okapi BM25F, exact phrases, inline ext:/path:/-term filters, prefix Trie, Damerau-Levenshtein fuzzy matcher, real-time watcher, rate limiting, and anti-path-traversal protection in .NET 9."
         },
         paths = new Dictionary<string, object>
@@ -39,13 +39,14 @@ public static class OpenApiSpec
             {
                 get = new
                 {
-                    summary = "Full-text BM25F search (exact, fuzzy, or prefix mode)",
+                    summary = "Full-text BM25F search (smart default, plus exact, fuzzy, and prefix modes)",
                     parameters = new object[]
                     {
                         new { name = "q", @in = "query", required = true, schema = new { type = "string", minLength = 1, maxLength = 256 } },
                         new { name = "limit", @in = "query", required = false, schema = new { type = "integer", minimum = 1, maximum = 50, @default = 10 } },
                         new { name = "fuzzy", @in = "query", required = false, schema = new { type = "boolean", @default = true } },
-                        new { name = "mode", @in = "query", required = false, schema = new { type = "string", @enum = new[] { "exact", "fuzzy", "prefix" } } }
+                        new { name = "mode", @in = "query", required = false, schema = new { type = "string", @enum = new[] { "smart", "exact", "fuzzy", "prefix" }, @default = "smart" } },
+                        new { name = "ext", @in = "query", required = false, schema = new { type = "string", description = "Optional comma-separated file extensions (e.g. cs,rs,ts,py)" } }
                     },
                     responses = new
                     {

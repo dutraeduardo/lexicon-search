@@ -28,6 +28,15 @@
     { "ac": "AC-24", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::uses_portuguese_mode_labels_and_tooltips" },
     { "ac": "AC-25", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::loads_legacy_config_without_theme_field" },
     { "ac": "AC-26", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::finds_case_insensitive_utf8_highlight_ranges" },
-    { "ac": "AC-27", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::formats_friendly_names_sizes_and_locations" }
+    { "ac": "AC-27", "spec": "specs/006-desktop-ui-redesign.spec.md", "test": "models::tests::formats_friendly_names_sizes_and_locations" },
+    { "ac": "AC-28", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "SmartSearchTests.MatchesFilenameAndPathWithHighPriority" },
+    { "ac": "AC-29", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "SmartSearchTests.MatchesPartialPrefixAndSubstringInRealTime" },
+    { "ac": "AC-30", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "SmartSearchTests.NormalizesPortugueseAccentsAndCasingAcrossContentAndPaths" },
+    { "ac": "AC-31", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "SmartSearchTests.AutomaticallyFallsBackToFuzzyWhenDirectSearchMisses" },
+    { "ac": "AC-32", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "ApiIntegrationTests.SmartSearchAndExtensionFilterEndpointsWorkEndToEnd" },
+    { "ac": "AC-33", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "models::tests::smart_mode_is_default_and_chips_filter_extensions" },
+    { "ac": "AC-34", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "models::tests::discovers_common_folders_and_validates_empty_directories" },
+    { "ac": "AC-35", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "models::tests::persists_favorites_resolves_paths_and_extracts_excerpts" },
+    { "ac": "AC-36", "spec": "specs/007-smart-search-and-desktop-features.spec.md", "test": "models::tests::accent_insensitive_preview_matches_and_occurrence_navigation" }
   ]
 }

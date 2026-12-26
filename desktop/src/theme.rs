@@ -32,6 +32,8 @@ pub struct Palette {
     pub status_warn_bg: Color32,
     pub highlight_bg: Color32,
     pub highlight_fg: Color32,
+    pub active_highlight_bg: Color32,
+    pub active_highlight_fg: Color32,
 }
 
 impl Palette {
@@ -68,6 +70,8 @@ impl Palette {
             status_warn_bg: Color32::from_rgb(66, 48, 16),
             highlight_bg: Color32::from_rgb(92, 67, 10),
             highlight_fg: Color32::from_rgb(254, 240, 138),
+            active_highlight_bg: Color32::from_rgb(234, 88, 12),
+            active_highlight_fg: Color32::from_rgb(255, 255, 255),
         }
     }
 
@@ -97,6 +101,8 @@ impl Palette {
             status_warn_bg: Color32::from_rgb(254, 243, 199),
             highlight_bg: Color32::from_rgb(254, 240, 138),
             highlight_fg: Color32::from_rgb(66, 32, 6),
+            active_highlight_bg: Color32::from_rgb(217, 119, 6),
+            active_highlight_fg: Color32::from_rgb(255, 255, 255),
         }
     }
 }
@@ -275,4 +281,34 @@ pub fn paint_close_icon(painter: &Painter, center: Pos2, radius: f32, color: Col
         ],
         stroke,
     );
+}
+
+/// Draws a crisp 5-point vector star icon for Favorites / Pinned files.
+pub fn paint_star_icon(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    filled: bool,
+    color: Color32,
+) {
+    let mut pts = Vec::with_capacity(11);
+    let inner = radius * 0.44;
+    for i in 0..10 {
+        let angle = (i as f32 / 10.0) * TAU - std::f32::consts::FRAC_PI_2;
+        let r = if i % 2 == 0 { radius } else { inner };
+        pts.push(pos2(center.x + angle.cos() * r, center.y + angle.sin() * r));
+    }
+    if filled {
+        for i in 0..10 {
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % 10];
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, p1, p2],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    }
+    pts.push(pts[0]);
+    painter.add(egui::Shape::line(pts, Stroke::new(1.4_f32, color)));
 }

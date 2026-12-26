@@ -398,6 +398,7 @@ public sealed class InvertedIndex : IDisposable
         var titleTokens = analyzer.Analyze(doc.Title);
         var headingTokens = analyzer.Analyze(doc.Headings);
         var bodyTokens = analyzer.Analyze(doc.Body);
+        var pathTokens = analyzer.Analyze(StripMultiRootPrefix(doc.RelativePath));
 
         var termData = new Dictionary<string, TermAccumulator>(StringComparer.Ordinal);
 
@@ -410,6 +411,22 @@ public sealed class InvertedIndex : IDisposable
             }
 
             acc.TitleTf++;
+        }
+
+        var extraPathTitleTokens = 0;
+        foreach (var token in pathTokens)
+        {
+            if (!termData.TryGetValue(token.Term, out var acc))
+            {
+                acc = new TermAccumulator();
+                termData[token.Term] = acc;
+            }
+
+            if (acc.TitleTf == 0)
+            {
+                acc.TitleTf = 1;
+                extraPathTitleTokens++;
+            }
         }
 
         foreach (var token in headingTokens)
@@ -443,13 +460,37 @@ public sealed class InvertedIndex : IDisposable
             doc.RelativePath,
             doc.Title,
             snippetSource,
-            titleTokens.Count,
+            titleTokens.Count + extraPathTitleTokens,
             headingTokens.Count,
             bodyTokens.Count,
             doc.FileSizeBytes,
             doc.LastWriteUtcTicks,
             doc.ContentHash,
             termData);
+    }
+
+    internal static string StripMultiRootPrefix(string path)
+    {
+        var colonIdx = path.IndexOf(':');
+        if (colonIdx > 0)
+        {
+            var allDigits = true;
+            for (var i = 0; i < colonIdx; i++)
+            {
+                if (!char.IsAsciiDigit(path[i]))
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+
+            if (allDigits)
+            {
+                return path[(colonIdx + 1)..];
+            }
+        }
+
+        return path;
     }
 
     private void InsertPreparedDocumentUnsafe(int docId, PreparedDocument prepared)

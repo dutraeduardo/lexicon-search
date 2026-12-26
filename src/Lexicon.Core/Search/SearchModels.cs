@@ -16,9 +16,25 @@ public sealed record SearchOptions
     public int Limit { get; init; } = 10;
 
     /// <summary>
+    /// Gets a value indicating whether Smart Search mode is enabled (combining high-priority filename/path
+    /// matching, partial prefix and substring matching, PT-BR diacritic folding, and automatic fuzzy fallback).
+    /// </summary>
+    public bool Smart { get; init; } = false;
+
+    /// <summary>
     /// Gets a value indicating whether missing query terms trigger Damerau-Levenshtein fuzzy expansion.
     /// </summary>
     public bool Fuzzy { get; init; } = false;
+
+    /// <summary>
+    /// Gets a value indicating whether query terms expand via the in-memory prefix Trie.
+    /// </summary>
+    public bool Prefix { get; init; } = false;
+
+    /// <summary>
+    /// Gets an optional explicit list of allowed file extensions (e.g. <c>[".cs", ".rs"]</c>) applied with OR semantics.
+    /// </summary>
+    public IReadOnlyList<string>? Extensions { get; init; }
 
     /// <summary>
     /// Gets the maximum number of fuzzy term expansions per missing query term.

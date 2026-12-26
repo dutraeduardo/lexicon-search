@@ -200,7 +200,7 @@ app.MapGet("/health", async (ISender sender, CancellationToken ct) =>
     {
         schema_version = 1,
         status = "ok",
-        version = "1.0.0",
+        version = "1.2.0",
         documents = stats.TotalDocuments,
         unique_terms = stats.UniqueTerms
     });
@@ -230,22 +230,31 @@ api.MapGet("/search", async (HttpRequest request, ISender sender, CancellationTo
         return BadRequest("Query parameter 'fuzzy' must be a single 'true' or 'false' value.");
     }
 
+    var hasExplicitFuzzy = !string.IsNullOrWhiteSpace(fuzzyRaw);
     if (!TryReadSingleQueryParam(request, "mode", out var modeRaw))
     {
         return BadRequest("Query parameter 'mode' must be provided at most once.");
     }
 
+    if (!TryReadSingleQueryParam(request, "ext", out var extRaw) ||
+        !TryParseExtensions(extRaw, out var extensions))
+    {
+        return BadRequest("Query parameter 'ext' must be a single comma-separated list of extensions.");
+    }
+
     SearchMode mode;
     if (string.IsNullOrWhiteSpace(modeRaw))
     {
-        mode = fuzzy ? SearchMode.Fuzzy : SearchMode.Exact;
+        mode = hasExplicitFuzzy
+            ? (fuzzy ? SearchMode.Fuzzy : SearchMode.Exact)
+            : SearchMode.Smart;
     }
     else if (!TryParseMode(modeRaw, out mode))
     {
-        return BadRequest("Query parameter 'mode' must be one of: exact, fuzzy, prefix.");
+        return BadRequest("Query parameter 'mode' must be one of: smart, exact, fuzzy, prefix.");
     }
 
-    var result = await sender.Send(new SearchDocumentsQuery(qRaw, limit, mode), ct);
+    var result = await sender.Send(new SearchDocumentsQuery(qRaw, limit, mode, extensions), ct);
     return Results.Ok(new
     {
         schema_version = 1,
@@ -471,6 +480,10 @@ static bool TryParseMode(string raw, out SearchMode mode)
 {
     switch (raw.Trim().ToLowerInvariant())
     {
+        case "smart":
+        case "inteligente":
+            mode = SearchMode.Smart;
+            return true;
         case "exact":
             mode = SearchMode.Exact;
             return true;
@@ -482,9 +495,44 @@ static bool TryParseMode(string raw, out SearchMode mode)
             mode = SearchMode.Prefix;
             return true;
         default:
-            mode = SearchMode.Fuzzy;
+            mode = SearchMode.Smart;
             return false;
     }
+}
+
+static bool TryParseExtensions(string raw, out IReadOnlyList<string>? extensions)
+{
+    extensions = null;
+    if (string.IsNullOrWhiteSpace(raw))
+    {
+        return true;
+    }
+
+    if (raw.Length > 128 || raw.Any(char.IsControl))
+    {
+        return false;
+    }
+
+    var parts = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    if (parts.Length is 0 or > 16)
+    {
+        return false;
+    }
+
+    var list = new List<string>(parts.Length);
+    foreach (var part in parts)
+    {
+        var clean = part.TrimStart('.');
+        if (clean.Length is 0 or > 16 || !clean.All(char.IsLetterOrDigit))
+        {
+            return false;
+        }
+
+        list.Add("." + clean.ToLowerInvariant());
+    }
+
+    extensions = list;
+    return true;
 }
 
 internal sealed record DocumentPathRequest(string? Path);
